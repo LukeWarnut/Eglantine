@@ -883,6 +883,26 @@ TEST_CASE("Ampere SHF.R.W.U64 with an immediate high word funnel-shifts 64 bits"
     }));
 }
 
+TEST_CASE("Ampere F2I without .NTZ converts NaN to 0x80000000", "[video_core][ampere]") {
+    // NAK leaves .NTZ (bit 77) clear: the hardware gives 0x80000000 for a NaN, signed or unsigned.
+    const auto nan_fixup = [](const Instruction& word) {
+        const std::array<Instruction, 2> code{{word, EXIT}};
+        const auto lowered = LowerToMaxwell(code);
+        REQUIRE(static_cast<bool>(lowered));
+        const bool mask = std::ranges::any_of(lowered.instructions, [](u64 w) {
+            return (w >> 48) == 0x5808 && (w & 0xff) == 253; // FSET.NAN R253
+        });
+        const bool merge = std::ranges::any_of(lowered.instructions, [](u64 w) {
+            return (w >> 51) == (0x5c40 >> 3) && (w & 0xff) == 0 && ((w >> 20) & 0xff) == 253 &&
+                   ((w >> 41) & 3) == 1; // LOP.OR R0, R0, R253
+        });
+        return mask && merge;
+    };
+    CHECK(nan_fixup({{0x00007305, 0x00000000, 0x0021d100, 0x000fe200}})); // F2I.FTZ.TRUNC R0, R0
+    CHECK(nan_fixup({{0x00007305, 0x00000000, 0x0021d000, 0x000fe200}})); // F2I.FTZ.U32.TRUNC
+    CHECK_FALSE(nan_fixup({{0x00007305, 0x00000000, 0x0021f100, 0x000fe200}})); // .NTZ
+}
+
 TEST_CASE("Ampere BMSK.W builds the mask with shifts", "[video_core][ampere]") {
     // paraLLEl-RDP (NAK's bfm): BMSK.W R14, RZ, R8 = (1 << (R8 & 31)) - 1.
     const std::array<Instruction, 2> code{{
@@ -1139,5 +1159,139 @@ TEST_CASE("Ampere bindless LDC (0x582) decodes handle and adds GPR offset", "[vi
     CHECK((ldg64 & 0xff) == 36);
     CHECK(((ldg64 >> 20) & 0xffffff) == 280);
     CHECK(((ldg64 >> 48) & 7) == 5);
+}
+
+TEST_CASE("Ampere uniform STL/LDL and negative relative local offsets lower to STL/LDL",
+          "[video_core][ampere]") {
+    const auto lower = [](Instruction word) {
+        const std::array<Instruction, 2> code{{word, EXIT}};
+        return LowerToMaxwell(code);
+    };
+
+    // RetroArch (Mesa NAK): STL.128 [URZ+0x10], R32 -> 4 scalar STL words from [RZ+0x10..0x1c].
+    const auto stl128 = lower({{0xff007987, 0x00001020, 0x08100c3f, 0x0005c400}});
+    REQUIRE(static_cast<bool>(stl128));
+    CHECK(CountMaxwell(stl128, 0xef5, 52) == 4);
+    for (u32 word = 0; word < 4; ++word) {
+        const u64 stl = stl128.instructions[word];
+        CHECK((stl >> 52) == 0xef5);
+        CHECK((stl & 0xff) == 32 + word);
+        CHECK(((stl >> 8) & 0xff) == 255);
+        CHECK(((stl >> 20) & 0xffffff) == 0x10 + 4 * word);
+        CHECK(((stl >> 48) & 7) == 4);
+    }
+
+    // RetroArch (Mesa NAK): STL.64 [URZ], R22 -> 2 scalar STL words.
+    const auto stl64 = lower({{0xff007987, 0x00000016, 0x08100a3f, 0x0005c200}});
+    REQUIRE(static_cast<bool>(stl64));
+    CHECK(CountMaxwell(stl64, 0xef5, 52) == 2);
+    CHECK((stl64.instructions[0] & 0xff) == 22);
+    CHECK((stl64.instructions[1] & 0xff) == 23);
+
+    // Non-URZ uniform base + GPR base: STL [R4 + UR2 + 0x8], R8.
+    const auto stl_combo = lower({{0x04007987, 0x00000808, 0x08100802, 0x0005c200}});
+    REQUIRE(static_cast<bool>(stl_combo));
+    const u64 add_base = FindMaxwell(stl_combo, 0x5c1, 52);
+    REQUIRE(add_base != 0);
+    CHECK((add_base & 0xff) == 250);
+    CHECK(((add_base >> 8) & 0xff) == 4);
+    CHECK(((add_base >> 20) & 0xff) == 218);
+    const u64 stl_base = FindMaxwell(stl_combo, 0xef5, 52);
+    REQUIRE(stl_base != 0);
+    CHECK(((stl_base >> 8) & 0xff) == 250);
+    CHECK(((stl_base >> 20) & 0xffffff) == 8);
+
+    // RetroArch (Mesa NAK): LDL R33, [R31 + URZ + -0x4].
+    const auto ldl_neg = lower({{0x1f217983, 0xfffffc3f, 0x08100800, 0x000e0400}});
+    REQUIRE(static_cast<bool>(ldl_neg));
+    const u64 ldl = FindMaxwell(ldl_neg, 0xef4, 52);
+    REQUIRE(ldl != 0);
+    CHECK((ldl & 0xff) == 33);
+    CHECK(((ldl >> 8) & 0xff) == 31);
+    CHECK(((ldl >> 20) & 0xffffff) == 0xfffffc);
+
+    // Multi-word crossing zero: LDL.64 R12, [R31 + URZ + -0x4] -> [-0x4, +0x0].
+    const auto ldl_cross_zero = lower({{0x1f0c7983, 0xfffffc3f, 0x08100a00, 0x000e0400}});
+    REQUIRE(static_cast<bool>(ldl_cross_zero));
+    REQUIRE(CountMaxwell(ldl_cross_zero, 0xef4, 52) == 2);
+    CHECK(((ldl_cross_zero.instructions[0] >> 20) & 0xffffff) == 0xfffffc);
+    CHECK(((ldl_cross_zero.instructions[1] >> 20) & 0xffffff) == 0);
+
+    // Negative offset with [RZ + URZ] has no base register and must be rejected.
+    const auto ldl_neg_rz = lower({{0xff217983, 0xfffffc3f, 0x08100800, 0x000e0400}});
+    CHECK_FALSE(static_cast<bool>(ldl_neg_rz));
+}
+
+TEST_CASE("Ampere USHF.R.W.U64 (0x499) lowers immediate 64-bit right shifts",
+          "[video_core][ampere]") {
+    // RetroArch (Mesa NAK): USHF.R.W.U64 UR0, UR4, UR0, 0x346c.
+    const std::array<Instruction, 2> unpred{{
+        {{0x04007499, 0x0000346c, 0x08001a00, 0x000fc800}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(unpred);
+    REQUIRE(static_cast<bool>(lowered));
+    const u64 mov_low_hi = FindMaxwell(lowered, 0x5c28, 48); // SHF.R (low/hi pair)
+    REQUIRE(mov_low_hi != 0);
+    CHECK(CountMaxwell(lowered, 0x5c28, 48) == 2);
+    // Immediate 0x346c is materialized via R249 so a uniform predicate guard can safely use R253.
+    const bool staged_r249 = std::ranges::any_of(lowered.instructions, [](u64 insn) {
+        return (insn >> 52) == 0x010 && (insn & 0xff) == 249;
+    });
+    CHECK(staged_r249);
+    // Wrapped shift amount enters via IADD32I R252, UR0, 0x3f.
+    const bool wrapped_r252 = std::ranges::any_of(lowered.instructions, [](u64 insn) {
+        return (insn >> 56) == 0x04 && (insn & 0xff) == 252 && ((insn >> 8) & 0xff) == 216 &&
+               ((insn >> 20) & 0xffffffffULL) == 63;
+    });
+    CHECK(wrapped_r252);
+
+    // Uniformly predicated @UP0 USHF.R.W.U64 (bits 12-15 = 0) reserves R253 for the guard without clobbering R249.
+    const std::array<Instruction, 2> guarded{{
+        {{0x04000499, 0x0000346c, 0x08001a00, 0x000fc800}},
+        EXIT,
+    }};
+    const auto guarded_lowered = LowerToMaxwell(guarded);
+    REQUIRE(static_cast<bool>(guarded_lowered));
+    const auto imm_stage = std::ranges::find_if(guarded_lowered.instructions, [](u64 insn) {
+        return (insn >> 52) == 0x010 && (insn & 0xff) == 249;
+    });
+    REQUIRE(imm_stage != guarded_lowered.instructions.end());
+    const auto ur_write = std::ranges::find_if(guarded_lowered.instructions, [](u64 insn) {
+        return (insn >> 48) == 0x5c47 && (insn & 0xff) == 216;
+    });
+    REQUIRE(ur_write != guarded_lowered.instructions.end());
+    CHECK(((*ur_write >> 16) & 7) != 7); // Guard predicate != PT on uniform target write
+
+    // USHF.R.S32.HI / USHF.R.U32.HI UR2, URZ, UR1, 0x10 -> Maxwell SHF.R with signed vs unsigned bit 48.
+    const auto hi_s32 = LowerToMaxwell(std::array<Instruction, 2>{{
+        {{0x3f027499, 0x00000010, 0x08011401, 0x000fc800}},
+        EXIT,
+    }});
+    REQUIRE(static_cast<bool>(hi_s32));
+    CHECK(FindMaxwell(hi_s32, 0x5c29, 48) != 0);
+
+    const auto hi_u32 = LowerToMaxwell(std::array<Instruction, 2>{{
+        {{0x3f027499, 0x00000010, 0x08011601, 0x000fc800}},
+        EXIT,
+    }});
+    REQUIRE(static_cast<bool>(hi_u32));
+    CHECK(FindMaxwell(hi_u32, 0x5c28, 48) != 0);
+}
+
+TEST_CASE("Ampere FRND with uniform source (0xd07) lowers to F2F", "[video_core][ampere]") {
+    // RetroArch (Mesa NAK): FRND.FTZ.FLOOR R1, UR6.
+    const std::array<Instruction, 2> code{{
+        {{0x00017d07, 0x00000006, 0x08215000, 0x000e0200}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    REQUIRE(static_cast<bool>(lowered));
+    const u64 f2f = FindMaxwell(lowered, 0x5ca8, 48);
+    REQUIRE(f2f != 0);
+    CHECK((f2f & 0xff) == 1);
+    CHECK(((f2f >> 20) & 0xff) == 222); // UR6 -> R222
+    CHECK(((f2f >> 39) & 0xf) == 9);    // FLOOR (8 + 1)
+    CHECK(((f2f >> 44) & 1) == 1);      // FTZ
 }
 } // namespace

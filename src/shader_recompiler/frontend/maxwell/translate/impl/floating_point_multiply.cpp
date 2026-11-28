@@ -68,6 +68,18 @@ void FMUL(TranslatorVisitor& v, u64 insn, const IR::F32& src_b, FmzMode fmz_mode
         .fmz_mode = CastFmzMode(fmz_mode),
     };
     IR::F32 value{v.ir.FPMul(op_a, op_b, fp_control)};
+    if (fp_rounding == FpRounding::RZ) {
+        // SPIR-V has no rounding mode for multiplications. The product of two floats is exact in
+        // 64 bits (24 + 24 significant bits): when the nearest result is larger in magnitude, step
+        // it one ulp toward zero (an overflow to infinity becomes the largest finite value, as on
+        // the hardware). NAK's integer division takes truncated quotients from FMUL.RZ.
+        const IR::F64 exact{v.ir.FPMul(v.ir.FPConvert(64, op_a), v.ir.FPConvert(64, op_b))};
+        const IR::F64 nearest{v.ir.FPConvert(64, value)};
+        const IR::U1 rounded_up{v.ir.FPGreaterThan(v.ir.FPAbs(nearest), v.ir.FPAbs(exact))};
+        const IR::U32 bits{v.ir.ISub(v.ir.BitCast<IR::U32>(value), v.ir.Imm32(1U))};
+        const IR::F32 truncated{v.ir.BitCast<IR::F32>(bits)};
+        value = IR::F32{v.ir.Select(rounded_up, truncated, value)};
+    }
     if (fmz_mode == FmzMode::FMZ && !sat) {
         // Do not implement FMZ if SAT is enabled, as it does the logic for us.
         // On D3D9 mode, anything * 0 is zero, even NAN and infinity

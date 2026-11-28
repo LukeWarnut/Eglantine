@@ -12,8 +12,10 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <cstdio>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -677,4 +679,93 @@ TEST_CASE("Ampere F2IP converts two floats to saturated bytes and packs them ove
             }
         }
     }
+}
+
+// Differential check against real hardware: EDEN_SASS_DIFF=<case file> from a sass_diff tool run
+// on an NVIDIA GPU (each case: one native instruction between a prologue loading R0-R79, P0-P6 and
+// UR0-UR15 from a slot per invocation and an epilogue storing them, with the hardware's result).
+// EDEN_SASS_DIFF_REPORT=<file> gets one line per case that differs; EDEN_SASS_DIFF_FILTER keeps
+// the cases whose disassembly contains it.
+TEST_CASE("Ampere lowering matches the hardware on recorded instructions", "[nvn][sass_diff]") {
+    const char* const path = std::getenv("EDEN_SASS_DIFF");
+    if (path == nullptr) {
+        SKIP("EDEN_SASS_DIFF not set");
+    }
+    auto rig = Rig::Create();
+    if (!rig) {
+        SKIP("no Vulkan device");
+    }
+    std::FILE* const file = std::fopen(path, "rb");
+    REQUIRE(file != nullptr);
+    const auto read = [&](void* data, size_t size) { return std::fread(data, 1, size, file) == size; };
+    std::array<char, 4> magic{};
+    std::array<u32, 6> header{};
+    REQUIRE(read(magic.data(), magic.size()));
+    REQUIRE(read(header.data(), sizeof(header)));
+    REQUIRE(std::string_view{magic.data(), 4} == "SDIF");
+    const u32 count = header[1], threads = header[2], groups = header[3], slot_bytes = header[4],
+              output = header[5];
+    const char* const filter = std::getenv("EDEN_SASS_DIFF_FILTER");
+    const char* const report_path = std::getenv("EDEN_SASS_DIFF_REPORT");
+    std::FILE* const report = report_path ? std::fopen(report_path, "w") : nullptr;
+    const size_t data_size = size_t{groups} * threads * slot_bytes;
+    std::vector<u8> input(data_size), expected(data_size);
+    u32 ran = 0, differing = 0, failed = 0;
+    for (u32 c = 0; c < count; ++c) {
+        u32 text_size = 0, word_count = 0;
+        REQUIRE(read(&text_size, 4));
+        std::string text(text_size, '\0');
+        REQUIRE(read(text.data(), text_size));
+        REQUIRE(read(&word_count, 4));
+        std::vector<Inst> program(word_count);
+        REQUIRE(read(program.data(), word_count * sizeof(Inst)));
+        REQUIRE(read(input.data(), data_size));
+        REQUIRE(read(expected.data(), data_size));
+        if (filter != nullptr && text.find(filter) == std::string::npos) {
+            continue;
+        }
+        ++ran;
+        std::vector<u8> slots = input;
+        const std::string error = rig->RunRaw(program, slots, slot_bytes, threads);
+        if (!error.empty()) {
+            ++failed;
+            if (report) std::fprintf(report, "ERROR %s | %s\n", text.c_str(), error.c_str());
+            continue;
+        }
+        std::string details;
+        u32 lanes_bad = 0;
+        for (u32 lane = 0; lane < groups * threads; ++lane) {
+            const u8* const in = input.data() + size_t{lane} * slot_bytes;
+            const u8* const want = expected.data() + size_t{lane} * slot_bytes + output;
+            const u8* const got = slots.data() + size_t{lane} * slot_bytes + output;
+            bool lane_bad = false;
+            for (u32 word = 0; word < 104; ++word) {
+                if (word == 87) continue;
+                u32 a, b;
+                std::memcpy(&a, want + word * 4, 4);
+                std::memcpy(&b, got + word * 4, 4);
+                if (a == b) continue;
+                lane_bad = true;
+                if (details.size() < 600) {
+                    u32 original;
+                    std::memcpy(&original, in + word * 4, 4);
+                    const std::string name = word < 80 ? fmt::format("R{}", word)
+                                             : word < 87 ? fmt::format("P{}", word - 80)
+                                                         : fmt::format("UR{}", word - 88);
+                    details += fmt::format(" [lane {} {} in {:08x} hw {:08x} ours {:08x}]", lane, name,
+                                           original, a, b);
+                }
+            }
+            lanes_bad += lane_bad ? 1 : 0;
+        }
+        if (lanes_bad != 0) {
+            ++differing;
+            if (report) std::fprintf(report, "DIFF %u lanes | %s |%s\n", lanes_bad, text.c_str(), details.c_str());
+        }
+    }
+    std::fclose(file);
+    if (report) std::fclose(report);
+    INFO(fmt::format("{} cases run, {} differ, {} failed to run", ran, differing, failed));
+    CHECK(differing == 0);
+    CHECK(failed == 0);
 }

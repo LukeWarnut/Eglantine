@@ -354,7 +354,56 @@ private:
         std::memcpy(bytes.data() + offset, &value, sizeof(value));
     }
 
-    VC::ProgramDesc MakeProgram(u64 serial, std::span<const Inst> program) {
+public:
+    /// Storage buffer 0's address in c[0] (the program loads it from there).
+    static constexpr u32 StorageAddressOffset = kStorageEntry;
+
+    /// Runs a whole program (its own prologue and epilogue) as `slots.size() / slot_bytes /
+    /// threads` workgroups of `threads` invocations over storage buffer 0, which holds `slots`
+    /// and is copied back into it. Returns an error message, empty on success.
+    std::string RunRaw(std::span<const Inst> program, std::vector<u8>& slots, u32 slot_bytes,
+                       u32 threads) {
+        using namespace std::chrono_literals;
+        if (slots.empty() || slots.size() > kPoolSize - kStorageOffset || threads == 0 ||
+            slot_bytes == 0 || slots.size() % (u64{slot_bytes} * threads) != 0) {
+            return "slot data out of range";
+        }
+        const u64 serial = next_program++;
+        std::memcpy(data + kStorageOffset, slots.data(), slots.size());
+        context->CreateProgram(MakeProgram(serial, program, threads));
+        std::vector<u64> list;
+        PushRecord(list, VC::Op::BindProgram,
+                   VC::BindProgramPayload{.program_serial = serial, .stages = 1u << 5});
+        const VC::BufferRange range{kPoolVa + kStorageOffset, slots.size()};
+        PushRecord(list, VC::Op::BindStorageBuffers,
+                   VC::BindBuffersPayload{.stage = 5, .first = 0, .count = 1},
+                   {reinterpret_cast<const u8*>(&range), sizeof(range)});
+        const u32 groups = static_cast<u32>(slots.size() / slot_bytes / threads);
+        PushRecord(list, VC::Op::Dispatch, VC::DispatchPayload{.x = groups, .y = 1, .z = 1});
+        list.push_back(0);
+        auto* end = reinterpret_cast<VC::RecordHeader*>(&list.back());
+        end->op = static_cast<u16>(VC::Op::End);
+        end->size = 8;
+        VC::Submission submission{};
+        submission.seq = ++next_seq;
+        submission.queue = 0;
+        submission.lists.push_back(std::move(list));
+        submission.retained_serials = {serial, 1};
+        const auto before = context->Stats();
+        context->Submit(std::move(submission));
+        if (!context->Wait(next_seq, 120s)) {
+            return "GPU wait timed out";
+        }
+        const auto after = context->Stats();
+        if (after.ops_failed != before.ops_failed || after.ops_unsupported != before.ops_unsupported) {
+            return "the replay failed (pipeline rejected)";
+        }
+        std::memcpy(slots.data(), data + kStorageOffset, slots.size());
+        return {};
+    }
+
+private:
+    VC::ProgramDesc MakeProgram(u64 serial, std::span<const Inst> program, u32 threads = 1) {
         const u32 inst_bytes = static_cast<u32>(program.size() * sizeof(Inst));
         const u32 c1_offset = (inst_bytes + 0xff) / 0x100 * 0x100;
         std::vector<u8> control(0x100, 0);
@@ -365,7 +414,7 @@ private:
         Put32(control, 0x44, c1_offset);
         control[0x4c] = 12;
         control[0x56] = 5; // compute
-        Put32(control, 0x58, 1);
+        Put32(control, 0x58, threads);
         Put32(control, 0x5c, 1);
         Put32(control, 0x60, 1);
         control[0xb1] = 1; // one uniform entry

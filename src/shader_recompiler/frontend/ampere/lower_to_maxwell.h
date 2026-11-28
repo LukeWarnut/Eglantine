@@ -112,10 +112,10 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     const auto operand = [&](u32 bit, u32 count = 1) { operands.push_back({bit, count}); };
     const u32 opcode = input.Bits(0, 12);
     switch (opcode) {
-    case 0x802: case 0xa02: case 0xb06: case 0xb08: case 0xd08: operand(16); break;
+    case 0x802: case 0xa02: case 0xb06: case 0xb07: case 0xb08: case 0xd07: case 0xd08: operand(16); break;
     case 0x804: case 0x80b: case 0x80c: operand(24); break; // 0x80b: FSETP, immediate B
     case 0x805: operand(16, 2); break;
-    case 0x306: case 0x308: operand(16); operand(32); break; // I2F, MUFU
+    case 0x306: case 0x307: case 0x308: operand(16); operand(32); break; // I2F, FRND, MUFU
     case 0x433: case 0x633: operand(16); operand(24); break;
     case 0x220: case 0x221: case 0x21b: operand(16); operand(24); operand(32); break; // 0x21b: BMSK
     case 0x421: case 0x817: case 0x820: operand(16); operand(24); break;
@@ -175,8 +175,10 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         const u32 width = input.Bits(73, 3), count = width == 6 ? 4 : width == 5 ? 2 : 1;
         operand(opcode == 0x984 ? 16 : 32, count); operand(24); break;
     }
-    case 0x387: case 0x983:
-        operand(opcode == 0x387 ? 32 : 16); operand(24); break;
+    case 0x387: case 0x983: case 0x987: {
+        const u32 width = input.Bits(73, 3), count = width == 6 ? 4 : width == 5 ? 2 : 1;
+        operand(opcode == 0x983 ? 16 : 32, count); operand(24); break;
+    }
     case 0x981: case 0x986: case 0x386: { // 0x386: STG with a register data operand
         const u32 width = input.Bits(73, 3), count = width == 6 ? 4 : width == 5 ? 2 : 1;
         operand(opcode == 0x981 ? 16 : 32, count);
@@ -309,8 +311,10 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         const u32 op = instruction.Bits(0, 12);
         uses_uniform_bank |= op == 0x4a4 || op == 0x2bf || op == 0x499;
         uses_uniform_bank |= op == 0x3c4 || op == 0x2bd || op == 0x896 || op == 0xf60 || op == 0xc11 || op == 0xd08 || op == 0xc0c || op == 0x986 || op == 0x9a8 || op == 0xc12 || op == 0xc17 || op == 0xe24 || op == 0xc24 || op == 0xd00 || op == 0xd09 || op == 0x9c3 || op == 0xc45 || op == 0x2a4 || op == 0x891 || op == 0x890 || op == 0x290 || op == 0x28c || op == 0x88c || op == 0x287 || op == 0x887 || op == 0x958 || op == 0xab9 || op == 0xabb || op == 0x899 || op == 0xc20 || op == 0xe21 || op == 0xe23 || op == 0xc02 ||
-                             op == 0x886 || op == 0x3c2 || op == 0xc82 || op == 0x882 || op == 0x292 || op == 0x892 || op == 0x291 || op == 0x981 || op == 0xc13 || op == 0xc10 || op == 0xc23 || op == 0x526 || op == 0x2be || op == 0x8a4 || op == 0xd05 || (op == 0x984 && instruction.Bits(91, 1)) || (op == 0x988 && instruction.Bits(91, 1)) || op == 0x89c || op == 0x883 || op == 0x2a5 || op == 0xd06 || op == 0xf63 || op == 0xf66 || op == 0xf69 || op == 0xc0b || op == 0x8a5 || op == 0x299 || op == 0xc09 || op == 0xc07 || op == 0xf6c || (op == 0x81c && instruction.Bits(67, 1)) || op == 0xc0a ||
+                             op == 0x886 || op == 0x3c2 || op == 0xc82 || op == 0x882 || op == 0x292 || op == 0x892 || op == 0x291 || op == 0x981 || op == 0xc13 || op == 0xc10 || op == 0xc23 || op == 0x526 || op == 0x2be || op == 0x8a4 || op == 0xd05 || (op == 0x984 && instruction.Bits(91, 1)) || (op == 0x988 && instruction.Bits(91, 1)) || op == 0x89c || op == 0x883 || op == 0x2a5 || op == 0xd06 || op == 0xd07 || op == 0xf63 || op == 0xf66 || op == 0xf69 || op == 0xc0b || op == 0x8a5 || op == 0x299 || op == 0xc09 || op == 0xc07 || op == 0xf6c || (op == 0x81c && instruction.Bits(67, 1)) || op == 0xc0a ||
                              (op == 0x83b && instruction.Bits(91, 1)) ||
+                             (op == 0x983 && instruction.Bits(91, 1)) ||
+                             (op == 0x987 && instruction.Bits(91, 1)) ||
                              (op == 0x98e && instruction.Bits(91, 1)) || op == 0x582;
     }
     const auto address_of = [](u32 index) { return 0x50U + index * 8 + ((index + 1) / 3) * 8; };
@@ -681,10 +685,10 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         // An ALU operand is loaded into R248, then the register form is lowered.
         if (const u32 base_op = opcode & 0x1ff, form = insn.Bits(9, 3);
             insn.Bits(91, 1) && !(base_op & 0x80) && (form == 5 || form == 3)) {
-            constexpr std::array<u32, 25> alu_ops{0x002, 0x007, 0x009, 0x00a, 0x00b, 0x00c, 0x010,
+            constexpr std::array<u32, 26> alu_ops{0x002, 0x007, 0x009, 0x00a, 0x00b, 0x00c, 0x010,
                                                   0x011, 0x012, 0x013, 0x017, 0x019, 0x020, 0x021,
                                                   0x023, 0x024, 0x025, 0x026, 0x028, 0x029, 0x02a,
-                                                  0x02b, 0x106, 0x108, 0x109};
+                                                  0x02b, 0x106, 0x107, 0x108, 0x109};
             // As the second source of these the cbuf moves into Rc, Rb's modifiers to Rc's.
             const bool third_source = base_op == 0x021 || base_op == 0x023 ||
                                       (base_op == 0x024 && !insn.Bits(74, 2));
@@ -2374,6 +2378,16 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             const bool is_signed = insn.Bits(72, 1);
             u32 source = opcode == 0xb05 ? materialize(2, 0, 252, absolute, negate)
                        : opcode == 0xd05 ? uniform_register(insn.Bits(32, 8)) : insn.Bits(32, 8);
+            // Without .NTZ a NaN converts to 0x80000000, signed or unsigned (measured on the
+            // hardware); the conversion below gives 0, so R253 = NaN ? 0x80000000 : 0 is ORed in.
+            const bool nan_to_minimum = !insn.Bits(77, 1) && opcode != 0xb05 && !half && !small &&
+                                        !signed_byte && !short_trunc && !unsigned_byte;
+            if (nan_to_minimum) {
+                emit(0x5800000000000000ULL | predicate | 253 | (u64{source} << 8) |
+                     (u64{source} << 20) | (u64{7} << 39) | (u64{8} << 48));
+                emit(0x0400000000000000ULL | predicate | 253 | (u64{253} << 8) |
+                     (u64{0x80000000U} << 20));
+            }
             if (half) {
                 extract_half({source, insn.Bits(60, 1) ? 3U : 2U, false, false}, 0, 252);
                 source = 252;
@@ -2420,6 +2434,10 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             }
             if (!is_signed && !small && !short_trunc && !unsigned_byte) {
                 emit(base(0x5c40000000000000ULL) | (dest << 8) | (u64{251} << 20) |
+                     (u64{1} << 41) | (u64{7} << 48));
+            }
+            if (nan_to_minimum) {
+                emit(base(0x5c40000000000000ULL) | (dest << 8) | (u64{253} << 20) |
                      (u64{1} << 41) | (u64{7} << 48));
             }
             break;
@@ -3063,12 +3081,15 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             }
             break;
         }
-        case 0x307: case 0xb07: { // FRND.F32, round to an integral floating-point value (0xb07: cbuf)
+        case 0x307: case 0xb07: case 0xd07: { // FRND.F32, round to an integral floating-point value (0xb07: cbuf, 0xd07: uniform)
             if (insn.Bits(75, 2) != 2 || insn.Bits(84, 2) != 2 || insn.Bits(81, 3) ||
-                insn.Bits(86, 6)) return fail(index, "native floating round format");
+                insn.Bits(86, 6) != (opcode == 0xd07 ? 0x20U : 0U))
+                return fail(index, "native floating round format");
+            const u32 src = opcode == 0xd07 ? uniform_register(insn.Bits(32, 8)) : insn.Bits(32, 8);
+            if (opcode == 0xd07 && src == ~0U) return fail(index, "native floating round uniform source");
             if (opcode == 0xb07 && !valid_cbuf()) return fail(index, "native constant buffer address");
             emit(base(opcode == 0xb07 ? 0x4ca8000000000000ULL : 0x5ca8000000000000ULL) | (u64{2} << 8) | (u64{2} << 10) |
-                 (opcode == 0xb07 ? cbuf() : u64{insn.Bits(32, 8)} << 20) | (u64{8 + insn.Bits(78, 2)} << 39) |
+                 (opcode == 0xb07 ? cbuf() : u64{src} << 20) | (u64{8 + insn.Bits(78, 2)} << 39) |
                  (u64{insn.Bits(80, 1)} << 44) | (u64{insn.Bits(63, 1)} << 45) |
                  (u64{insn.Bits(62, 1)} << 49));
             break;
@@ -3099,23 +3120,42 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             result.instructions.push_back(translated);
             break;
         }
-        case 0x387: case 0x983: { // Local spill at [Ra + immediate byte offset].
+        case 0x387: case 0x983: case 0x987: { // Local spill at [Ra (+ URb) + immediate byte offset].
             // The size is bits 73-75 (0-3 = U8, S8, U16, S16, then 4, 5, 6 = 32, 64, 128 bits), as
             // Maxwell's; wider accesses become 32-bit ones. A load's bit 85 (.LU) is a cache hint.
-            const bool store = opcode == 0x387;
+            const bool store = opcode == 0x387 || opcode == 0x987;
             const u32 size = insn.Bits(73, 3);
-            const u32 data = insn.Bits(32, 8), offset = insn.Bits(40, 24), address = insn.Bits(24, 8);
+            const u32 data = insn.Bits(32, 8), offset = insn.Bits(40, 24);
+            const s32 signed_offset = static_cast<s32>(offset << 8) >> 8;
+            u32 address = insn.Bits(24, 8);
+            const bool uniform_base = (opcode == 0x983 || opcode == 0x987) && insn.Bits(91, 1);
+            const u32 base_register = uniform_base ? uniform_register(insn.Bits(store ? 64 : 32, 8)) : 255U;
+            const u32 final_address = base_register != 255 ? (address == 255 ? base_register : 250U) : address;
             const u32 words = size == 6 ? 4 : size == 5 ? 2 : 1, value = store ? data : static_cast<u32>(dest);
             const u32 alignment = size < 2 ? 1U : size < 4 ? 2U : 4U;
-            if ((address != 255 && address >= 246) || (store && insn.Bits(16, 8)) || (!store && data) ||
+            const bool offset_out_of_range =
+                final_address == 255
+                    ? (signed_offset < 0 || signed_offset + static_cast<s32>(4 * words) > 0x800000)
+                    : (signed_offset < -0x800000 || signed_offset + static_cast<s32>(4 * (words - 1)) > 0x7fffff);
+            const u32 ignored = (store ? 0xe00U : 0x200e00U) | (uniform_base ? (store ? 0x080000ffU : 0x08000000U) : 0U);
+            if ((address != 255 && address >= 246) || (store && insn.Bits(16, 8)) ||
+                (!store && !uniform_base && data) || (opcode == 0x987 && !uniform_base) ||
+                base_register == ~0U ||
                 (value != 255 && (value + words > 248 || (value & (words - 1)))) || (!store && value == 255) ||
-                (offset & (alignment - 1)) || offset + 4 * words > 0x800000 || size > 6 ||
-                (insn.words[2] & ~(store ? 0xe00U : 0x200e00U)) != 0x00100000U)
+                (offset & (alignment - 1)) || offset_out_of_range || size > 6 ||
+                (insn.words[2] & ~ignored) != 0x00100000U)
                 return fail(index, "native local scalar spill mode");
+            if (base_register != 255) {
+                if (address != 255)
+                    emit(0x5c10000000000000ULL | predicate | 250 | (u64{address} << 8) |
+                         (u64{base_register} << 20));
+                address = final_address;
+            }
             for (u32 word = 0; word < words; ++word)
                 emit((store ? 0xef50000000000000ULL : 0xef40000000000000ULL) | predicate |
                      (value == 255 ? 255U : value + word) | (u64{address} << 8) |
-                     (u64{offset + 4 * word} << 20) | (u64{size < 4 ? size : 4U} << 48));
+                     (u64{static_cast<u32>(signed_offset + static_cast<s32>(4 * word)) & 0xffffffU} << 20) |
+                     (u64{size < 4 ? size : 4U} << 48));
             break;
         }
         case 0x803: { // P2R PR, register merge source, immediate mask, byte select (76-77)
@@ -3308,15 +3348,32 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                  (u64{source} << 8) | (u64{shift} << 20) | (u64{insn.Bits(75, 1)} << 39));
             break;
         }
-        case 0x499: { // USHF.L[.W].U32.HI URd, URZ, URb, imm: imm << URb, as 0x419 below
+        case 0x499: { // USHF by an immediate high word: .L/.R .U32/.I32.HI (imm op URb) and .R.U64 (imm:URa >> URb)
             const u32 target = uniform_register(static_cast<u32>(dest));
             const u32 shift = uniform_register(insn.Bits(64, 8));
-            if (insn.Bits(24, 8) != 63 || (insn.words[2] & ~0x8ffU) != 0x08010600 ||
-                (insn.words[3] & 0xc00001ffU) || target == ~0U || target == 255 || shift == ~0U)
+            if ((insn.words[3] & 0xc00001ffU) || target == ~0U || target == 255 || shift == ~0U)
+                return fail(index, "native uniform immediate shift mode");
+            if ((insn.words[2] & ~0x8ffU) == 0x08001200) {
+                const u32 low = uniform_register(insn.Bits(24, 8));
+                if (low == ~0U)
+                    return fail(index, "native uniform immediate 64-bit shift mode");
+                u32 amount = shift;
+                if (insn.Bits(75, 1)) {
+                    emit(0x0400000000000000ULL | predicate | 252 | (u64{amount} << 8) | (u64{63} << 20));
+                    amount = 252;
+                }
+                mov_imm(249, insn.words[1]);
+                right_shift_u64_low(target, low, 249, amount);
+                break;
+            }
+            if (insn.Bits(24, 8) != 63 || (insn.words[2] & ~0x1affU) != 0x08010400)
                 return fail(index, "native uniform immediate high-word shift mode");
+            const bool right = insn.Bits(76, 1) != 0;
+            const bool arithmetic = right && insn.Bits(73, 2) == 2;
             mov_imm(250, insn.words[1]);
-            emit(0x5c48000000000000ULL | predicate | target | (u64{250} << 8) |
-                 (u64{shift} << 20) | (u64{insn.Bits(75, 1)} << 39));
+            emit((right ? 0x5c28000000000000ULL : 0x5c48000000000000ULL) | predicate | target |
+                 (u64{250} << 8) | (u64{shift} << 20) | (u64{insn.Bits(75, 1)} << 39) |
+                 (u64{arithmetic} << 48));
             break;
         }
         case 0x419: { // SHF.L[.W].U32.HI Rd, RZ, Rb, imm (high word of imm:0 << Rb) = imm << Rb
