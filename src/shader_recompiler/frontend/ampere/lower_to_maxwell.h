@@ -117,7 +117,7 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0x805: operand(16, 2); break;
     case 0x306: case 0x308: operand(16); operand(32); break; // I2F, MUFU
     case 0x433: case 0x633: operand(16); operand(24); break;
-    case 0x220: case 0x221: operand(16); operand(24); operand(32); break;
+    case 0x220: case 0x221: case 0x21b: operand(16); operand(24); operand(32); break; // 0x21b: BMSK
     case 0x421: case 0x817: case 0x820: operand(16); operand(24); break;
     case 0x81a: operand(16); operand(24); break;
     case 0x919: operand(16); break;
@@ -137,7 +137,7 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0x321: operand(16, input.Bits(74, 2) + 1); operand(24); operand(32); break;
     case 0x322: operand(24); operand(32, input.Bits(74, 2) + 1); break;
     case 0x927: operand(24); operand(32); break;
-    case 0x9a8: operand(16); operand(32); break; // ATOMG: result in Rd, data operand at bit 32.
+    case 0x9a8: operand(16); operand(24, 2); operand(32); break; // ATOMG: result in Rd, address at 24, data at 32.
     case 0xb6c: case 0xf6c: { // TXD: results in Rd/Rd+1 and the second destination, coordinates in Ra, gradients in Rb..Rb+3.
         const u32 channels = static_cast<u32>(std::popcount(input.Bits(72, 4)));
         operand(16, (std::min)((std::max)(channels, 1U), 2U));
@@ -1441,8 +1441,12 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             const u32 type = insn.Bits(73, 3);
             const u32 operation = insn.Bits(87, 3);
             const bool uniform_address = insn.Bits(24, 8) == 255;
+            // Mesa NAK on SM73+ adds URZ (bits 64-69, bit 91) to a 64-bit register address (bit 90).
+            const bool register_plus_urz = !uniform_address && insn.Bits(64, 6) == 63;
             const u32 variable = 0x03800e00U | (uniform_address ? 0x3fU : 0U);
-            const u32 mode = uniform_address ? 0x0c10e100U : 0x0010e100U;
+            const u32 mode = uniform_address    ? 0x0c10e100U
+                             : register_plus_urz ? 0x0c10e13fU
+                                                 : 0x0010e100U;
             const s32 offset = static_cast<s32>(insn.Bits(40, 24) << 8) >> 8;
             if ((insn.words[2] & ~variable) != mode ||
                 (type != 0 && type != 1 && type != 3) || (type == 3 && operation != 0))
@@ -1602,10 +1606,13 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             break;
         }
         case 0x9a8: { // ATOMG.E.ADD.STRONG.GPU U32 through a uniform pointer plus an offset.
-            const u32 address = uniform_register(insn.Bits(64, 6));
+            // Or (Mesa NAK on SM73+) a 64-bit register address (bit 70) plus URZ.
+            const bool register_plus_urz = insn.Bits(24, 8) != 255 && insn.Bits(64, 6) == 63;
+            const u32 address = register_plus_urz ? insn.Bits(24, 8) : uniform_register(insn.Bits(64, 6));
             const s32 offset = static_cast<s32>(insn.Bits(40, 24) << 8) >> 8;
-            if (insn.Bits(24, 8) != 255 || offset < -0x80000 || offset > 0x7ffff ||
-                (insn.words[2] & ~0x3fU) != 0x081ee140 || address == ~0U || (address & 1))
+            if ((insn.Bits(24, 8) != 255 && !register_plus_urz) || offset < -0x80000 || offset > 0x7ffff ||
+                (insn.words[2] & ~0x3fU) != 0x081ee140 || address == ~0U || (address & 1) ||
+                (register_plus_urz && address >= 246))
                 return fail(index, "native global atomic mode");
             emit(0xed00000000000000ULL | predicate | dest | (u64{address} << 8) |
                 (u64{insn.Bits(32, 8)} << 20) | (u64{static_cast<u32>(offset) & 0xfffff} << 28) |
@@ -1776,6 +1783,17 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             emit(base(right ? 0x5cf8000000000000ULL : 0x5bf8000000000000ULL) |
                 (u64{right ? high : 255U} << 8) | (u64{shift} << 20) |
                 (u64{right ? 255U : low} << 39) | (u64{insn.Bits(75, 1)} << 50));
+            break;
+        }
+        case 0x21b: { // BMSK.W Rd, Ra, Rb (Mesa NAK's bfm): ((1 << (Rb & 31)) - 1) << (Ra & 31).
+            if ((insn.words[2] & ~0xffU) != 0x800 || insn.words[1] > 255)
+                return fail(index, "native bit mask mode");
+            mov_imm(250, 1);
+            emit(0x5c48000000000000ULL | predicate | 250 | (u64{250} << 8) |
+                 (u64{insn.Bits(32, 8)} << 20) | (u64{1} << 39));
+            emit(0x1c00000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{0xffffffffU} << 20));
+            emit(0x5c48000000000000ULL | predicate | static_cast<u32>(dest) | (u64{250} << 8) |
+                 (u64{insn.Bits(24, 8)} << 20) | (u64{1} << 39));
             break;
         }
         case 0x300: case 0xd00: { // FLO, including a uniform source.
@@ -2470,13 +2488,18 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             // the level, offset and sample Rb, instead of the values being split evenly over both.
             // The two agree for 1D with up to one more value and 2D with one or two (Ra = x, y).
             const u32 extras = u32{level} + u32{offsets} + u32{multisample};
-            const bool same_layout = insn.Bits(60, 1) || (dimension == 0 && extras <= 1) ||
+            // 2D array at level zero with a texel offset, NAK's non-scalar form: layer, x, y in
+            // Ra..Ra+2 and the packed offsets in Rb (paraLLEl-RDP's VI filter).
+            const bool array_offset = array && offsets && !level && !multisample && !insn.Bits(60, 1);
+            const bool same_layout = insn.Bits(60, 1) || array_offset ||
+                                     (dimension == 0 && extras <= 1) ||
                                      (dimension == 1 && extras >= 1 && extras <= 2);
             if (!same_layout || (dimension != 0 && dimension != 1 && !array && !volume) ||
                 swizzle == ~0U || (insn.Bits(76, 5) & ~5U) ||
                 (multisample && (dimension != 1 || level || offsets || (source_a & 1) || source_a >= 254 ||
                                  source_b == 255)) ||
-                (offsets && (dimension != 1 || (source_a & 1) || source_a >= 254 || source_b == 255 ||
+                (offsets && !array_offset &&
+                 (dimension != 1 || (source_a & 1) || source_a >= 254 || source_b == 255 ||
                              (level && ((source_b & 1) || source_b >= 254)))) ||
                 insn.Bits(81, 3) != 7 || (insn.Bits(87, 3) != 1 && !level) || (level && volume) ||
                 (level && dimension == 1 && ((source_a & 1) || source_a >= 254)) ||
@@ -2509,6 +2532,23 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                 const u32 components = static_cast<u32>(std::popcount(mask));
                 for (u32 i = 0; i < components; ++i)
                     copy(i < 2 || !split ? static_cast<u32>(dest) + i : second_dest + (i - 2), 250 + i);
+                break;
+            }
+            if (array_offset) {
+                // TLDS has no array form with offsets: Maxwell TLD.LZ.AOFFI reads the same lists
+                // (layer, x, y from its Ra; the packed offsets from its Rb), staged in R250-R253.
+                for (u32 i = 0; i < 3; ++i)
+                    emit(0x5c98000000000000ULL | predicate | (250 + i) | (u64{15} << 39) | (u64{source_a + i} << 20));
+                emit(0x5c98000000000000ULL | predicate | 253 | (u64{15} << 39) | (u64{source_b} << 20));
+                emit(0xdc00000000000000ULL | predicate | 246 | (u64{250} << 8) | (u64{253} << 20) |
+                     (u64{3} << 28) | (u64{mask} << 31) | (u64{1} << 35) | (u64{insn.Bits(40, 14)} << 36) |
+                     (u64{insn.Bits(90, 1)} << 49) | (u64{7} << 51));
+                const u32 components = static_cast<u32>(std::popcount(mask));
+                for (u32 i = 0; i < components; ++i) {
+                    const u32 target = !split || i < 2 ? static_cast<u32>(dest) + i : second_dest + (i - 2);
+                    if (target != 255 && (split || i < 2))
+                        emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{246 + i} << 20));
+                }
                 break;
             }
             if (array && level) {
@@ -3281,12 +3321,28 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         }
         case 0x419: { // SHF.L[.W].U32.HI Rd, RZ, Rb, imm (high word of imm:0 << Rb) = imm << Rb
             // .W (bit 75) wraps the shift to Rb & 31; without it a shift of 32 or more gives zero,
-            // like Maxwell SHL without .W (bit 39). SHF.R (bit 76, Mesa NAK) is imm >> Rb, SHR.U32.
-            if (insn.Bits(24, 8) != 255 || (insn.words[2] & ~0x18ffU) != 0x00010600)
+            // like Maxwell SHL without .W (bit 39). SHF.R (bit 76, Mesa NAK) is imm >> Rb, SHR.U32;
+            // SHF.R.S32 (bits 73-74 = 2, paraLLEl-RDP) is the arithmetic SHR.S32 (bit 48).
+            if ((insn.words[2] & ~0x8ffU) == 0x00001200) {
+                // SHF.R[.W].U64 Rd, Ra, Rb, imm (paraLLEl-RDP): the low word of (imm:Ra) >> Rb.
+                // .W wraps the shift to Rb & 63 (R252); the high word goes in R253.
+                u32 shift = insn.Bits(64, 8);
+                if (insn.Bits(75, 1)) {
+                    emit(0x0400000000000000ULL | predicate | 252 | (u64{shift} << 8) | (u64{63} << 20));
+                    shift = 252;
+                }
+                mov_imm(253, insn.words[1]);
+                right_shift_u64_low(static_cast<u32>(dest), insn.Bits(24, 8), 253, shift);
+                break;
+            }
+            if (insn.Bits(24, 8) != 255 || (insn.words[2] & ~0x1affU) != 0x00010400)
                 return fail(index, "native funnel shift immediate mode");
+            const bool right = insn.Bits(76, 1) != 0;
+            const bool arithmetic = right && insn.Bits(73, 2) == 2;
             mov_imm(250, insn.words[1]);
-            emit(base(insn.Bits(76, 1) ? 0x5c28000000000000ULL : 0x5c48000000000000ULL) | (u64{250} << 8) |
-                 (u64{insn.Bits(64, 8)} << 20) | (u64{insn.Bits(75, 1)} << 39));
+            emit(base(right ? 0x5c28000000000000ULL : 0x5c48000000000000ULL) | (u64{250} << 8) |
+                 (u64{insn.Bits(64, 8)} << 20) | (u64{insn.Bits(75, 1)} << 39) |
+                 (u64{arithmetic} << 48));
             break;
         }
         case 0x805: { // CS2R SRZ

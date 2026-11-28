@@ -147,10 +147,50 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
         });
         return;
     }
+    if (native_homebrew && one_word && operation == 0) {
+        // Mesa NVK's mme_store_global: its macros patch the next launch's QMD and root table
+        // (an indirect dispatch's group counts), which the next methods read. Write it now, as
+        // below High GPU accuracy; a fence-deferred write launches with stale grids.
+        memory_manager.Write<u32>(address, payload);
+        if (const auto device = memory_manager.GpuToCpuAddress(address)) {
+            Tegra::Nx2SemaphoreWaiters::Get().OnWrite(*device, payload);
+        }
+        return;
+    }
     rasterizer->Query(address, VideoCommon::QueryType::Payload,
                       one_word ? VideoCommon::QueryPropertiesFlags::IsAFence
                                : VideoCommon::QueryPropertiesFlags::HasTimeout,
                       payload, 0);
+}
+
+namespace {
+constexpr u32 NativeMmeMemAddressA = 0x154;
+constexpr u32 NativeMmeMemAddressB = 0x155;
+constexpr u32 NativeMmeDataRamAddress = 0x156;
+constexpr u32 NativeMmeDmaRead = 0x157;
+constexpr u32 NativeMmeDmaReadFifoed = 0x158;
+
+GPUVAddr NativeDmaSource(std::span<const u32> registers) {
+    return (GPUVAddr{registers[NativeMmeMemAddressA] & 0x1ffffff} << 32) |
+           registers[NativeMmeMemAddressB];
+}
+} // namespace
+
+void KeplerCompute::NativeDmaRead(std::span<const u32> registers, u32 method, u32 count,
+                                  std::vector<u32>& fifo, std::span<u32> data_ram) {
+    const GPUVAddr source = NativeDmaSource(registers);
+    const u32 words = std::min<u32>(count, 0x1000);
+    if (method == NativeMmeDmaReadFifoed) {
+        const size_t old_size = fifo.size();
+        fifo.resize(old_size + words);
+        memory_manager.ReadWordsUnsafe(source, fifo.data() + old_size, words);
+        return;
+    }
+    const u32 ram = registers[NativeMmeDataRamAddress];
+    if (ram < data_ram.size()) {
+        memory_manager.ReadWordsUnsafe(source, data_ram.data() + ram,
+                                       std::min<size_t>(words, data_ram.size() - ram));
+    }
 }
 
 bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 argument, bool is_last_call) {
@@ -200,6 +240,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
         if (native_data_ram) native_macro->native_interpreter.active_dram = native_data_ram;
         const u32 dram0_before = (*native_macro->native_interpreter.active_dram)[0x27];
         const u32 start = native_macro_positions[entry];
+        bool read_memory = false;
         const auto emit = [&](u32 address, u32 value) {
             static u32 diagnostic_writes{};
             static const bool log_emits = std::getenv("EDEN_NX2_SEM_WATCH_EMITS") != nullptr;
@@ -208,6 +249,23 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
             if (address >= 0xe00) return false;
             VideoCommon::Nx2Profile::Scope method_scope{VideoCommon::Nx2Profile::Zone::Method};
             CallMethod(system, address, value, true);
+            if (address == NativeMmeDmaRead || address == NativeMmeDmaReadFifoed) {
+                // NVK's indirect dispatch reads its group counts, which a previous dispatch
+                // may have written and which may still be only in host buffers.
+                read_memory = true;
+                const GPUVAddr source = NativeDmaSource(native_registers);
+                const size_t bytes = size_t{std::min<u32>(value, 0x1000)} * sizeof(u32);
+                if (memory_manager.IsMemoryDirty(source, bytes,
+                                                 VideoCommon::CacheType::BufferCache)) {
+                    memory_manager.FlushRegion(source, bytes, VideoCommon::CacheType::BufferCache);
+                }
+                if (!VideoCommon::GpuSplit::Get().Active() ||
+                    VideoCommon::GpuSplit::OnBackThread()) {
+                    memory_manager.FlushQueryResults(source, bytes);
+                }
+                NativeDmaRead(native_registers, address, value, native_parameters,
+                              *native_macro->native_interpreter.active_dram);
+            }
             return true;
         };
 #ifdef ARCHITECTURE_x86_64
@@ -272,7 +330,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 return emit(address, value);
             });
         const auto& interpreter = native_macro->native_interpreter;
-        if (use_memo && !watched && result.success && !interpreter.read_registers &&
+        if (use_memo && !watched && result.success && !read_memory && !interpreter.read_registers &&
             !interpreter.reread_data_ram && code_generation == native_macro->native_code_generation) {
             memo.Store(start, native_memo_parameters, interpreter.data_ram_reads,
                        interpreter.data_ram_writes, native_macro->native_writes);
@@ -2212,6 +2270,24 @@ void KeplerCompute::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& s
         FrontApply(fs, address, value);
         split.MacroWrite(this, address, value, FrontEffect(address));
         FrontNoteWrites(split, fs, address);
+        if (address == NativeMmeDmaRead || address == NativeMmeDmaReadFifoed) {
+            // As Maxwell3D::FrontDmaRead: the words may be written by work still queued for
+            // the back, whose caches may hold newer ones.
+            split.Drain(VideoCommon::DrainSite::MacroDmaRead);
+            const GPUVAddr source = NativeDmaSource(fs.registers);
+            const size_t bytes = size_t{std::min<u32>(value, 0x1000)} * sizeof(u32);
+            split.Run(
+                [memory = &memory_manager, source, bytes] {
+                    if (memory->IsMemoryDirty(source, bytes,
+                                              VideoCommon::CacheType::BufferCache)) {
+                        memory->FlushRegion(source, bytes, VideoCommon::CacheType::BufferCache);
+                    }
+                    memory->FlushQueryResults(source, bytes);
+                },
+                VideoCommon::DrainSite::MacroDmaFlush);
+            NativeDmaRead(fs.registers, address, value, fs.parameters,
+                          *macro.native_interpreter.active_dram);
+        }
         return true;
     };
     if (!macro.native_jit) {

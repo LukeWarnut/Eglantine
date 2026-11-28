@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <iterator>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
 
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
@@ -838,6 +840,130 @@ TEST_CASE("Ampere SHF.R.HI by a register shifts the immediate right", "[video_co
     CHECK(((shift >> 20) & 0xff) == 0);
     CHECK(((shift >> 39) & 1) == 1); // .W
     CHECK(((shift >> 48) & 1) == 0); // unsigned
+}
+
+TEST_CASE("Ampere SHF.R.S32.HI by a register shifts the immediate arithmetically", "[video_core][ampere]") {
+    // paraLLEl-RDP (NAK): SHF.R.W.S32.HI R59, RZ, R57, 0x10.
+    const std::array<Instruction, 2> code{{
+        {{0xff3b7419, 0x00000010, 0x00011c39, 0x000fc800}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    REQUIRE(static_cast<bool>(lowered));
+    const u64 shift = FindMaxwell(lowered, 0x5c28 >> 3, 51);
+    REQUIRE(shift != 0);
+    CHECK((shift & 0xff) == 59);
+    CHECK(((shift >> 8) & 0xff) == 250);
+    CHECK(((shift >> 20) & 0xff) == 57);
+    CHECK(((shift >> 39) & 1) == 1); // .W
+    CHECK(((shift >> 48) & 1) == 1); // signed
+}
+
+TEST_CASE("Ampere SHF.R.W.U64 with an immediate high word funnel-shifts 64 bits", "[video_core][ampere]") {
+    // paraLLEl-RDP (NAK): SHF.R.W.U64 R0, R8, R0, 0x6174253, the low word of (imm:R8) >> (R0 & 63).
+    const std::array<Instruction, 2> code{{
+        {{0x08007419, 0x06174253, 0x00001a00, 0x000fc200}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    REQUIRE(static_cast<bool>(lowered));
+    // .W: the shift is R0 & 63, taken into R252 before R0 is overwritten.
+    const u64 mask = FindMaxwell(lowered, 0x04, 56);
+    REQUIRE(mask != 0);
+    CHECK((mask & 0xff) == 252);
+    CHECK(((mask >> 8) & 0xff) == 0);
+    CHECK(((mask >> 20) & 0xffffffff) == 63);
+    // Low word: R8 >> s (SHR), the high word's part (R253) by SHL and SHR, joined into R0.
+    CHECK(std::ranges::any_of(lowered.instructions, [](u64 word) {
+        return (word >> 48) == 0x5c28 && (word & 0xff) == 250 && ((word >> 8) & 0xff) == 8 &&
+               ((word >> 20) & 0xff) == 252;
+    }));
+    CHECK(std::ranges::any_of(lowered.instructions, [](u64 word) {
+        return (word >> 51) == (0x5c40 >> 3) && (word & 0xff) == 0;
+    }));
+}
+
+TEST_CASE("Ampere BMSK.W builds the mask with shifts", "[video_core][ampere]") {
+    // paraLLEl-RDP (NAK's bfm): BMSK.W R14, RZ, R8 = (1 << (R8 & 31)) - 1.
+    const std::array<Instruction, 2> code{{
+        {{0xff0e721b, 0x00000008, 0x00000800, 0x000fc200}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    REQUIRE(static_cast<bool>(lowered));
+    std::vector<u64> shifts;
+    std::ranges::copy_if(lowered.instructions, std::back_inserter(shifts),
+                         [](u64 word) { return (word >> 48) == 0x5c48; });
+    REQUIRE(shifts.size() == 2);
+    CHECK(((shifts[0] >> 20) & 0xff) == 8);   // 1 << width
+    CHECK((shifts[1] & 0xff) == 14);
+    CHECK(((shifts[1] >> 8) & 0xff) == 250);
+    CHECK(((shifts[1] >> 20) & 0xff) == 255); // << position (RZ)
+    CHECK(((shifts[0] >> 39) & 1) == 1);      // .W
+    CHECK(((shifts[1] >> 39) & 1) == 1);
+    CHECK(FindMaxwell(lowered, 0x1c, 56) != 0); // - 1
+}
+
+TEST_CASE("Ampere RED at [Ra.64+URZ] uses the register address", "[video_core][ampere]") {
+    // paraLLEl-RDP (NAK): RED.E.OR.STRONG.GPU [R4.64+URZ], R8.
+    const std::array<Instruction, 2> code{{
+        {{0x04ff098e, 0x00000008, 0x0f10e13f, 0x0003c200}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    REQUIRE(static_cast<bool>(lowered));
+    const u64 red = FindMaxwell(lowered, 0xebf8 >> 3, 51);
+    REQUIRE(red != 0);
+    CHECK((red & 0xff) == 8);           // data
+    CHECK(((red >> 8) & 0xff) == 4);    // address
+    CHECK(((red >> 23) & 7) == 6);      // OR
+    CHECK(((red >> 48) & 1) == 1);      // .E
+}
+
+TEST_CASE("Ampere ATOMG at [Ra.64+URZ] uses the register address", "[video_core][ampere]") {
+    // paraLLEl-RDP (NAK): @P1 ATOMG.E.ADD.STRONG.GPU R5, [R8.64+URZ+0xc], R5.
+    const std::array<Instruction, 2> code{{
+        {{0x080519a8, 0x00000c05, 0x081ee17f, 0x000e0400}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    REQUIRE(static_cast<bool>(lowered));
+    const u64 atom = FindMaxwell(lowered, 0xed, 56);
+    REQUIRE(atom != 0);
+    CHECK((atom & 0xff) == 5);               // result
+    CHECK(((atom >> 8) & 0xff) == 8);        // address
+    CHECK(((atom >> 20) & 0xff) == 5);       // data
+    CHECK(((atom >> 28) & 0xfffff) == 0xc);  // offset
+    CHECK(((atom >> 48) & 1) == 1);          // .E
+}
+
+TEST_CASE("Ampere TLD.LZ of a 2D array with an offset lowers to TLD.AOFFI", "[video_core][ampere]") {
+    // paraLLEl-RDP's VI filter (NAK): TLD.LZ.AOFFI R16, R8, R5, R14, 0x0, 1, ARRAY_2D, 0xf.
+    // Without the scalar bit: layer, x, y in R8-R10, the packed offsets in R5.
+    const std::array<Instruction, 2> code{{
+        {{0x08107b66, 0xa0400005, 0x009e1f0e, 0x00008200}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    REQUIRE(static_cast<bool>(lowered));
+    const u64 tld = FindMaxwell(lowered, 0xdc, 56);
+    REQUIRE(tld != 0);
+    CHECK(((tld >> 28) & 7) == 3);   // ARRAY_2D
+    CHECK(((tld >> 31) & 0xf) == 15);
+    CHECK(((tld >> 35) & 1) == 1);   // AOFFI
+    CHECK(((tld >> 55) & 1) == 0);   // LZ
+    CHECK(((tld >> 8) & 0xff) == 250);
+    CHECK(((tld >> 20) & 0xff) == 253);
+    // The staged lists: layer, x, y and the offsets.
+    const auto moved = [&](u32 target, u32 source) {
+        return std::ranges::any_of(lowered.instructions, [&](u64 word) {
+            return (word >> 48) == 0x5c98 && (word & 0xff) == target && ((word >> 20) & 0xff) == source;
+        });
+    };
+    CHECK(moved(250, 8));
+    CHECK(moved(251, 9));
+    CHECK(moved(252, 10));
+    CHECK(moved(253, 5));
 }
 
 TEST_CASE("Ampere global loads at [Ra.64+URZ] use the register address", "[video_core][ampere]") {

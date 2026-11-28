@@ -323,6 +323,10 @@ private:
     std::unique_ptr<FrontState> front;
     bool front_macros{}; ///< The front owns the macro code and bindings (the back skips them)
 
+    /// A macro's MME_DMA_READ (0x157, into data RAM) or MME_DMA_READ_FIFOED (0x158, appended to
+    /// `fifo`) of `count` words from SET_MME_MEM_ADDRESS_A/B. The caller flushes the source.
+    void NativeDmaRead(std::span<const u32> registers, u32 method, u32 count,
+                       std::vector<u32>& fifo, std::span<u32> data_ram);
     bool DispatchNativeCompute(const NativeQmdScheduler::Descriptor& descriptor);
     void ProcessNativeReportSemaphore(u32 argument);
     void DescribeNativeResources(const NativeQmdScheduler::Descriptor& qmd);
