@@ -2203,7 +2203,9 @@ std::pair<typename TextureCache<P>::Image*, BufferImageCopy> TextureCache<P>::Dm
     const BufferImageCopy copy{
         .buffer_offset = 0,
         .buffer_size = buffer_size,
-        .buffer_row_length = convert(buffer_operand.pitch),
+        // The pitch is in bytes, not in the copy's elements: with remapped 4-byte elements
+        // (Mesa NVK's uploads) converting it like the lengths read 4x the rows, past the buffer.
+        .buffer_row_length = buffer_operand.pitch / bpp,
         .buffer_image_height = buffer_operand.height,
         .image_subresource =
             {
