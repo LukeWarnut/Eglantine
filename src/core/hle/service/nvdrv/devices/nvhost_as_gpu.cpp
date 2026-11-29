@@ -8,6 +8,7 @@
 // SPDX-FileCopyrightText: 2021 Skyline Team and Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
@@ -17,6 +18,7 @@
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "core/core.h"
+#include "core/hle/kernel/k_process.h"
 #include "core/hle/service/nvdrv/core/container.h"
 #include "core/hle/service/nvdrv/core/heap_mapper.h"
 #include "core/hle/service/nvdrv/core/nvmap.h"
@@ -45,6 +47,18 @@ nvhost_as_gpu::~nvhost_as_gpu() {
         if (range.shared) {
             Nx2GpuMemoryRegistry::Get().ReleaseDeviceRange(range.asid, key.first, key.second);
         }
+    }
+    if (!nx2_mirror_windows.empty()) {
+        system.GPU().RunInOrder([&smmu = system.Host1x().MemoryManager(),
+                                 mirrored = Nx2TakeMirrored(0, ~0ULL),
+                                 windows = std::move(nx2_mirror_windows)] {
+            for (const auto& [device, piece] : mirrored) {
+                smmu.Unmap(device, piece);
+            }
+            for (const auto& [block, window] : windows) {
+                smmu.Free(window, 1ULL << Nx2MirrorBlockBits);
+            }
+        });
     }
     // GPU thread work queued by this address space (its unmaps) still uses the memory manager:
     // free it after that work.
@@ -149,6 +163,10 @@ void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size) {
                   gpu_address, size);
         return;
     }
+    if (Nx2MirrorsGpuAddresses(*session, gpu_address, cpu_address)) {
+        Nx2MapMirrored(*session, gpu_address, cpu_address, size);
+        return;
+    }
     // The same CPU range is often mapped twice (at its own address and in a sparse region), so
     // reuse its SMMU mapping.
     Nx2DeviceRange range{};
@@ -199,8 +217,107 @@ void nvhost_as_gpu::Nx2Unmap(u64 gpu_address, u64 size) {
         return;
     }
     // The GPU thread may still be running command lists that use the range.
-    system.GPU().RunInOrder([gmmu = gmmu.get(), gpu_address, size] { gmmu->Unmap(gpu_address, size); });
+    system.GPU().RunInOrder(
+        [gmmu = gmmu.get(), &smmu = system.Host1x().MemoryManager(), gpu_address, size,
+         mirrored = Nx2TakeMirrored(gpu_address, size)] {
+            gmmu->Unmap(gpu_address, size);
+            for (const auto& [device, piece] : mirrored) {
+                smmu.Unmap(device, piece);
+            }
+        });
     LOG_DEBUG(Service_NVDRV, "Switch 2 GPU unmapping {:#x}+{:#x}", gpu_address, size);
+}
+
+bool nvhost_as_gpu::Nx2MirrorsGpuAddresses(const NvCore::Session& session, u64 gpu_address,
+                                           u64 cpu_address) const {
+    // EDEN_NX2_SHARED_HOMEBREW_RANGES=1 (A/B aid): homebrew maps share the CPU range's device
+    // range, as retail ones do (they also reach that memory through its identity mapping).
+    static const bool shared = std::getenv("EDEN_NX2_SHARED_HOMEBREW_RANGES") != nullptr;
+    return !shared && gpu_address != cpu_address && session.process != nullptr &&
+           session.process->GetProgramId() == 0;
+}
+
+void nvhost_as_gpu::Nx2MapMirrored(const NvCore::Session& session, u64 gpu_address,
+                                   u64 cpu_address, u64 size) {
+    constexpr u64 block_size = 1ULL << Nx2MirrorBlockBits;
+    auto& smmu = system.Host1x().MemoryManager();
+    struct Piece {
+        u64 gpu;
+        u64 cpu;
+        u64 size;
+        DAddr device;
+    };
+    std::vector<Piece> pieces;
+    for (u64 offset = 0; offset < size;) {
+        const u64 gpu = gpu_address + offset;
+        const u64 piece = (std::min)(size - offset, block_size - (gpu & (block_size - 1)));
+        auto [window, inserted] = nx2_mirror_windows.try_emplace(gpu >> Nx2MirrorBlockBits, 0);
+        if (inserted) {
+            window->second = smmu.Allocate(block_size);
+            if (window->second == 0) {
+                nx2_mirror_windows.erase(window);
+                LOG_CRITICAL(Service_NVDRV, "Switch 2 GPU mapping {:#x}+{:#x}: out of SMMU space",
+                             gpu_address, size);
+                return;
+            }
+        }
+        pieces.push_back({gpu, cpu_address + offset, piece,
+                          window->second + (gpu & (block_size - 1))});
+        offset += piece;
+    }
+    // A map over a mirrored range replaces it: its device pages are mapped again below.
+    Nx2TakeMirrored(gpu_address, size);
+    nx2_mirrored.emplace(gpu_address, gpu_address + size);
+    for (const Piece& piece : pieces) {
+        Nx2GpuMemoryRegistry::Get().RecordDeviceRange(piece.cpu, piece.size, piece.device);
+    }
+    // In GPU-thread order, as in Nx2Map; unmapping first drops what the caches hold for the
+    // device pages from an earlier mapping.
+    system.GPU().MapInOrder(gpu_address, size,
+                            [gmmu = gmmu.get(), &smmu, asid = session.asid,
+                             pieces = std::move(pieces)] {
+                                for (const Piece& piece : pieces) {
+                                    smmu.Unmap(piece.device, piece.size);
+                                    smmu.Map(piece.device, piece.cpu, piece.size, asid, true);
+                                    gmmu->Map(piece.gpu, piece.device, piece.size,
+                                              Tegra::PTEKind::PITCH, false);
+                                }
+                            });
+    LOG_DEBUG(Service_NVDRV, "Switch 2 GPU mapping {:#x}+{:#x} -> CPU {:#x} (device follows GPU)",
+              gpu_address, size, cpu_address);
+}
+
+std::vector<std::pair<DAddr, u64>> nvhost_as_gpu::Nx2TakeMirrored(u64 gpu_address, u64 size) {
+    constexpr u64 block_size = 1ULL << Nx2MirrorBlockBits;
+    const u64 end = gpu_address + size;
+    std::vector<std::pair<DAddr, u64>> taken;
+    auto it = nx2_mirrored.upper_bound(gpu_address);
+    if (it != nx2_mirrored.begin()) {
+        --it;
+    }
+    while (it != nx2_mirrored.end() && it->first < end) {
+        const auto [start, stop] = *it;
+        if (stop <= gpu_address) {
+            ++it;
+            continue;
+        }
+        it = nx2_mirrored.erase(it);
+        if (start < gpu_address) {
+            nx2_mirrored.emplace(start, gpu_address);
+        }
+        if (stop > end) {
+            nx2_mirrored.emplace(end, stop);
+        }
+        for (u64 gpu = (std::max)(start, gpu_address); gpu < (std::min)(stop, end);) {
+            const u64 piece =
+                (std::min)((std::min)(stop, end) - gpu, block_size - (gpu & (block_size - 1)));
+            taken.emplace_back(nx2_mirror_windows.at(gpu >> Nx2MirrorBlockBits) +
+                                   (gpu & (block_size - 1)),
+                               piece);
+            gpu += piece;
+        }
+    }
+    return taken;
 }
 
 void nvhost_as_gpu::Nx2Release(u64 cpu_address, u64 size) {

@@ -38,6 +38,7 @@ class Module;
 namespace Service::Nvidia::NvCore {
 class Container;
 class NvMap;
+struct Session;
 } // namespace Service::Nvidia::NvCore
 
 namespace Service::Nvidia::Devices {
@@ -246,6 +247,21 @@ private:
     };
     std::map<std::pair<u64, u64>, Nx2DeviceRange> nx2_device_ranges;
     void Nx2Release(u64 cpu_address, u64 size);
+
+    // Homebrew (NVK) builds large GPU memory from 4 MiB pieces of heap memory mapped back to back
+    // in GPU VA. The caches need a buffer that spans pieces to be contiguous in device memory too,
+    // so homebrew mappings at requested addresses get device addresses that follow the GPU
+    // address: a 1 GiB device window per 1 GiB block of GPU VA.
+    static constexpr u32 Nx2MirrorBlockBits = 30;
+    bool Nx2MirrorsGpuAddresses(const NvCore::Session& session, u64 gpu_address,
+                                u64 cpu_address) const;
+    void Nx2MapMirrored(const NvCore::Session& session, u64 gpu_address, u64 cpu_address,
+                        u64 size);
+    /// Removes [gpu_address, +size) from the mirrored mappings; returns the device pieces
+    /// (device address, size) it covered.
+    std::vector<std::pair<DAddr, u64>> Nx2TakeMirrored(u64 gpu_address, u64 size);
+    std::map<u64, DAddr> nx2_mirror_windows; ///< GPU block -> device window
+    std::map<u64, u64> nx2_mirrored;         ///< GPU start -> end of mirrored mappings
 
     // Switch 2 sparse regions: a device range per region, mapped for the GPU when it's created;
     // blocks get memory behind their device pages as the GPU writes them.
