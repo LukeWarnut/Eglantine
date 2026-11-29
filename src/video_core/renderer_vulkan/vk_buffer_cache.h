@@ -276,7 +276,10 @@ public:
         multi_range_total += size;
     }
 
-    bool BindMultiRangeStorageBuffer(u64 key, bool is_written);
+    bool BindMultiRangeStorageBuffer(u64 key, bool is_written, bool copy_back_writes = false);
+
+    /// Copies what the last dispatch wrote to gathered multi-range buffers back to their sources.
+    void FlushMultiRangeWrites();
 
     void InvalidateMultiRange(u64 key) {
         multi_range_buffers.Invalidate(key);
@@ -354,6 +357,14 @@ private:
     MultiRangeBufferCache multi_range_buffers;
     boost::container::small_vector<MultiRangeSource, 16> multi_range_sources;
     VkDeviceSize multi_range_total{};
+    struct MultiRangeWrite {
+        VkBuffer gathered;
+        VkBuffer source;
+        VkDeviceSize gathered_offset;
+        VkDeviceSize source_offset;
+        VkDeviceSize size;
+    };
+    boost::container::small_vector<MultiRangeWrite, 16> multi_range_writes;
 
     StreamUniformRef last_stream_uniform{};
 

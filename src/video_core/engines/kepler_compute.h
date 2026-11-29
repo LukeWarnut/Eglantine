@@ -328,6 +328,10 @@ private:
     void NativeDmaRead(std::span<const u32> registers, u32 method, u32 count,
                        std::vector<u32>& fifo, std::span<u32> data_ram);
     bool DispatchNativeCompute(const NativeQmdScheduler::Descriptor& descriptor);
+    /// EDEN_NX2_DISPATCH_CAPTURE: whether this dispatch is the one to capture (its state before
+    /// is then kept), and writing the capture once it ran.
+    bool CaptureDispatchBefore(const NativeQmdScheduler::Descriptor& qmd, GPUVAddr program);
+    void CaptureDispatchAfter();
     void ProcessNativeReportSemaphore(u32 argument);
     void DescribeNativeResources(const NativeQmdScheduler::Descriptor& qmd);
     bool RememberDlssMotionVectors();

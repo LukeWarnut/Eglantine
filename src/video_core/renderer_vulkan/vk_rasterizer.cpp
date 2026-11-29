@@ -1964,6 +1964,7 @@ void RasterizerVulkan::DispatchCompute() {
     }
     if (!pipeline->Configure(*kepler_compute, *gpu_memory, scheduler, buffer_cache,
                              texture_cache)) {
+        buffer_cache.FlushMultiRangeWrites();
         if (kepler_compute->IsNativeMode()) throw Shader::RuntimeError("Native compute resources unavailable");
         return;
     }
@@ -2056,6 +2057,7 @@ void RasterizerVulkan::DispatchCompute() {
             }
             cmdbuf.DispatchIndirect(indirect_buffer, indirect_offset);
         });
+        buffer_cache.FlushMultiRangeWrites();
         NoteWriterDeps(*pipeline);
         SubmitNx2ListCopies();
         publish_collision_map();
@@ -2064,6 +2066,7 @@ void RasterizerVulkan::DispatchCompute() {
     const std::array<u32, 3> dim{qmd.grid_dim_x, qmd.grid_dim_y, qmd.grid_dim_z};
     const std::array<u32, 3> max_dim{device.GetMaxComputeWorkGroupCount()};
     if (dim[0] > max_dim[0] || dim[1] > max_dim[1] || dim[2] > max_dim[2]) {
+        buffer_cache.FlushMultiRangeWrites();
         return;
     }
     scheduler.RequestOutsideRenderPassOperationContext();
@@ -2074,6 +2077,7 @@ void RasterizerVulkan::DispatchCompute() {
         }
         cmdbuf.Dispatch(dim[0], dim[1], dim[2]);
     });
+    buffer_cache.FlushMultiRangeWrites();
     NoteWriterDeps(*pipeline);
     SubmitNx2ListCopies();
     publish_collision_map();

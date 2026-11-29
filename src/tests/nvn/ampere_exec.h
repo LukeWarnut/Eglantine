@@ -337,6 +337,7 @@ private:
     static constexpr u64 kPoolVa = 0x4000'0000;
     static constexpr u64 kPoolSize = 16ull * 1024 * 1024;
     static constexpr u64 kStorageOffset = 0x1000;
+    static constexpr u64 kConstantOffset = 0x80'0000; // RunRaw's uniform buffer 0
     static constexpr u32 kStorageEntry = 0x20; // c0: header 0x10, one uniform entry, then storage 0
     static constexpr u64 kPoolCpuCached = 4;
 
@@ -360,12 +361,14 @@ public:
 
     /// Runs a whole program (its own prologue and epilogue) as `slots.size() / slot_bytes /
     /// threads` workgroups of `threads` invocations over storage buffer 0, which holds `slots`
-    /// and is copied back into it. Returns an error message, empty on success.
+    /// and is copied back into it. `constants`, when given, is uniform buffer 0: c[0x3].
+    /// Returns an error message, empty on success.
     std::string RunRaw(std::span<const Inst> program, std::vector<u8>& slots, u32 slot_bytes,
-                       u32 threads) {
+                       u32 threads, std::span<const u8> constants = {}) {
         using namespace std::chrono_literals;
-        if (slots.empty() || slots.size() > kPoolSize - kStorageOffset || threads == 0 ||
-            slot_bytes == 0 || slots.size() % (u64{slot_bytes} * threads) != 0) {
+        if (slots.empty() || slots.size() > kConstantOffset - kStorageOffset || threads == 0 ||
+            slot_bytes == 0 || slots.size() % (u64{slot_bytes} * threads) != 0 ||
+            constants.size() > kPoolSize - kConstantOffset) {
             return "slot data out of range";
         }
         const u64 serial = next_program++;
@@ -378,6 +381,13 @@ public:
         PushRecord(list, VC::Op::BindStorageBuffers,
                    VC::BindBuffersPayload{.stage = 5, .first = 0, .count = 1},
                    {reinterpret_cast<const u8*>(&range), sizeof(range)});
+        if (!constants.empty()) {
+            std::memcpy(data + kConstantOffset, constants.data(), constants.size());
+            const VC::BufferRange uniform_range{kPoolVa + kConstantOffset, constants.size()};
+            PushRecord(list, VC::Op::BindUniformBuffers,
+                       VC::BindBuffersPayload{.stage = 5, .first = 0, .count = 1},
+                       {reinterpret_cast<const u8*>(&uniform_range), sizeof(uniform_range)});
+        }
         const u32 groups = static_cast<u32>(slots.size() / slot_bytes / threads);
         PushRecord(list, VC::Op::Dispatch, VC::DispatchPayload{.x = groups, .y = 1, .z = 1});
         list.push_back(0);

@@ -2227,6 +2227,19 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             emit(base(0xeed0000000000000ULL) | (u64{address} << 8) |
                  (u64{insn.Bits(40, 24)} << 20) | (u64{1} << 45) | (u64{size} << 48));
             if (strong_load) emit(0xef98000000000000ULL | predicate | (u64{1} << 8));
+            // Bits 64-67 (Mesa NAK's bounds-checked loads, LDG ..., !P0): the load's own predicate,
+            // P(7 - (v & 7)) negated by bit 67, v = 0 for none. While it is false the destination
+            // reads zero (measured on the hardware): select zero after the load.
+            if (const u32 load_predicate = insn.Bits(64, 4); opcode == 0x981 && load_predicate != 0 &&
+                                                            dest != 255) {
+                const u32 count = size < 5 ? 1U : size == 5 ? 2U : 4U;
+                for (u32 i = 0; i < count; ++i) {
+                    const u32 target = static_cast<u32>(dest) + i;
+                    emit(0x5ca0000000000000ULL | predicate | target | (u64{target} << 8) |
+                         (u64{255} << 20) | (u64{7 - (load_predicate & 7)} << 39) |
+                         (u64{load_predicate >> 3} << 42));
+                }
+            }
             break;
         }
         case 0x386: case 0x986: { // Global store of 32/64/128 bits, 64-bit address.

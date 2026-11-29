@@ -646,6 +646,158 @@ void KeplerCompute::CallMultiMethod(Core::System& system, u32 method, const u32*
     }
 }
 
+namespace {
+// EDEN_NX2_DISPATCH_CAPTURE=<dir> with EDEN_NX2_DISPATCH_CAPTURE_PROGRAM=<hex code address> (the
+// shader dump's "-cs-<address>") and EDEN_NX2_DISPATCH_CAPTURE_SKIP=<n>: write the (n+1)th dispatch
+// of that program to <dir>/dispatch-<address>-<n>.bin for tools/nx2/dispatch_replay.py: its QMD and
+// code, its constant buffers, and the buffers they describe ({u64 address, u32 size} at 16-byte
+// steps, as Mesa NVK's descriptors) before and after it ran.
+struct DispatchCaptureState {
+    std::string directory;
+    GPUVAddr program{};
+    u32 skip{};
+    u32 seen{};
+    bool done{};
+    std::vector<u8> header; // everything but the buffers' contents after
+    std::vector<std::pair<GPUVAddr, u32>> ranges;
+    std::vector<std::vector<u8>> before;
+};
+
+DispatchCaptureState& DispatchCapture() {
+    static DispatchCaptureState state = [] {
+        DispatchCaptureState result;
+        if (const char* directory = std::getenv("EDEN_NX2_DISPATCH_CAPTURE")) {
+            result.directory = directory;
+            const char* program = std::getenv("EDEN_NX2_DISPATCH_CAPTURE_PROGRAM");
+            const char* skip = std::getenv("EDEN_NX2_DISPATCH_CAPTURE_SKIP");
+            result.program = program ? std::strtoull(program, nullptr, 16) : 0;
+            result.skip = skip ? static_cast<u32>(std::strtoul(skip, nullptr, 10)) : 0;
+        }
+        return result;
+    }();
+    return state;
+}
+
+template <typename T>
+void AppendValue(std::vector<u8>& out, const T& value) {
+    const auto* bytes = reinterpret_cast<const u8*>(&value);
+    out.insert(out.end(), bytes, bytes + sizeof(T));
+}
+} // namespace
+
+bool KeplerCompute::CaptureDispatchBefore(const NativeQmdScheduler::Descriptor& qmd,
+                                          GPUVAddr program) {
+    auto& capture = DispatchCapture();
+    if (capture.directory.empty() || capture.done || program != capture.program ||
+        capture.seen++ != capture.skip) {
+        return false;
+    }
+    const auto read = [&](GPUVAddr address, u32 size) {
+        memory_manager.FlushRegion(address, size, VideoCommon::CacheType::All);
+        std::vector<u8> bytes(size);
+        memory_manager.ReadBlockUnsafe(address, bytes.data(), size);
+        return bytes;
+    };
+    auto& out = capture.header;
+    out.clear();
+    out.insert(out.end(), {'N', 'X', 'D', 'C'});
+    AppendValue(out, u32{1});
+    AppendValue(out, program);
+    for (const u32 value : {launch_description.grid_dim_x.Value(), launch_description.grid_dim_y.Value(),
+                            launch_description.grid_dim_z.Value(), launch_description.block_dim_x.Value(),
+                            launch_description.block_dim_y.Value(), launch_description.block_dim_z.Value(),
+                            launch_description.shared_alloc.Value()}) {
+        AppendValue(out, value);
+    }
+    out.insert(out.end(), reinterpret_cast<const u8*>(qmd.data()),
+               reinterpret_cast<const u8*>(qmd.data() + qmd.size()));
+    // Code: up to 64 KiB, as far as it is mapped.
+    u32 code_size = 0x10000;
+    while (code_size > 0 && !memory_manager.IsFullyMappedRange(program, code_size)) {
+        code_size -= 0x1000;
+    }
+    AppendValue(out, code_size);
+    const auto code = read(program, code_size);
+    out.insert(out.end(), code.begin(), code.end());
+    // Constant buffers, and the {address, size} pairs in them.
+    std::vector<std::pair<GPUVAddr, u32>> found;
+    std::vector<u8> banks;
+    u32 bank_count = 0;
+    for (u32 slot = 0; slot < NumConstBuffers; ++slot) {
+        const auto& buffer = launch_description.const_buffer_config[slot];
+        const u32 size = std::min<u32>(buffer.size.Value(), 0x10000);
+        if (!((launch_description.const_buffer_enable_mask.Value() >> slot) & 1) || size == 0 ||
+            !memory_manager.IsFullyMappedRange(buffer.Address(), size)) {
+            continue;
+        }
+        const auto bytes = read(buffer.Address(), size);
+        ++bank_count;
+        AppendValue(banks, slot);
+        AppendValue(banks, buffer.Address());
+        AppendValue(banks, size);
+        banks.insert(banks.end(), bytes.begin(), bytes.end());
+        for (u32 offset = 0; offset + 12 <= size; offset += 16) {
+            u64 address;
+            u32 length;
+            std::memcpy(&address, bytes.data() + offset, sizeof(address));
+            std::memcpy(&length, bytes.data() + offset + 8, sizeof(length));
+            if (address != 0 && length != 0 && length <= (256u << 20) &&
+                memory_manager.IsFullyMappedRange(address, length)) {
+                found.emplace_back(address, length);
+            }
+        }
+    }
+    AppendValue(out, bank_count);
+    out.insert(out.end(), banks.begin(), banks.end());
+    // Overlapping buffers become one range, so the replay keeps their aliasing.
+    std::ranges::sort(found);
+    capture.ranges.clear();
+    for (const auto& [address, length] : found) {
+        if (!capture.ranges.empty() &&
+            address <= capture.ranges.back().first + capture.ranges.back().second) {
+            auto& last = capture.ranges.back();
+            last.second = static_cast<u32>(
+                std::max<u64>(last.first + last.second, address + length) - last.first);
+        } else {
+            capture.ranges.emplace_back(address, length);
+        }
+    }
+    capture.before.clear();
+    for (const auto& [address, length] : capture.ranges) {
+        capture.before.push_back(read(address, length));
+    }
+    LOG_INFO(HW_GPU, "Dispatch capture: program {:#x}, {} constant buffers, {} buffers", program,
+             bank_count, capture.ranges.size());
+    return true;
+}
+
+void KeplerCompute::CaptureDispatchAfter() {
+    auto& capture = DispatchCapture();
+    capture.done = true;
+    std::vector<u8> out = std::move(capture.header);
+    AppendValue(out, static_cast<u32>(capture.ranges.size()));
+    for (size_t i = 0; i < capture.ranges.size(); ++i) {
+        const auto [address, length] = capture.ranges[i];
+        // The download waits for the dispatch, which marked what it wrote as GPU-modified.
+        memory_manager.FlushRegion(address, length, VideoCommon::CacheType::All);
+        std::vector<u8> after(length);
+        memory_manager.ReadBlockUnsafe(address, after.data(), length);
+        AppendValue(out, address);
+        AppendValue(out, length);
+        out.insert(out.end(), capture.before[i].begin(), capture.before[i].end());
+        out.insert(out.end(), after.begin(), after.end());
+    }
+    const std::string path =
+        fmt::format("{}/dispatch-{:x}-{}.bin", capture.directory, capture.program, capture.skip);
+    if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
+        std::fwrite(out.data(), 1, out.size(), file);
+        std::fclose(file);
+        LOG_INFO(HW_GPU, "Dispatch capture written to {} ({} bytes)", path, out.size());
+    } else {
+        LOG_ERROR(HW_GPU, "Dispatch capture: unable to write {}", path);
+    }
+}
+
 bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& qmd) {
     launch_description = {};
     launch_description.grid_dim_x.Assign(qmd[12]);
@@ -918,8 +1070,12 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
         return false;
     }
     bool dispatched = true;
+    const bool capture = CaptureDispatchBefore(qmd, program);
     try {
         rasterizer->DispatchCompute();
+        if (capture) {
+            CaptureDispatchAfter();
+        }
         diag_note("ok");
     } catch (const Shader::Exception& error) {
         diag_note("failed", error.what());

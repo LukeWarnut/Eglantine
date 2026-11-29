@@ -903,6 +903,31 @@ TEST_CASE("Ampere F2I without .NTZ converts NaN to 0x80000000", "[video_core][am
     CHECK_FALSE(nan_fixup({{0x00007305, 0x00000000, 0x0021f100, 0x000fe200}})); // .NTZ
 }
 
+TEST_CASE("Ampere LDG with a load predicate reads zero while it is false", "[video_core][ampere]") {
+    // NAK's bounds-checked load: LDG.E.STRONG.GPU R0, [R4.64+URZ], !P0 (bits 64-67 = 0xf).
+    const std::array<Instruction, 2> code{{
+        {{0x04007981, 0x0000003f, 0x0c1ee90f, 0x000fe200}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    REQUIRE(static_cast<bool>(lowered));
+    const u64 select = FindMaxwell(lowered, 0x5ca0, 48);
+    REQUIRE(select != 0);
+    CHECK((select & 0xff) == 0);           // R0 =
+    CHECK(((select >> 8) & 0xff) == 0);    // !P0 ? R0
+    CHECK(((select >> 20) & 0xff) == 255); //       : RZ
+    CHECK(((select >> 39) & 7) == 0);
+    CHECK(((select >> 42) & 1) == 1);
+    // Without the predicate (bits 64-67 zero) the load stands alone.
+    const std::array<Instruction, 2> plain{{
+        {{0x04007981, 0x0000003f, 0x0c1ee900, 0x000fe200}},
+        EXIT,
+    }};
+    const auto plain_lowered = LowerToMaxwell(plain);
+    REQUIRE(static_cast<bool>(plain_lowered));
+    CHECK(FindMaxwell(plain_lowered, 0x5ca0, 48) == 0);
+}
+
 TEST_CASE("Ampere BMSK.W builds the mask with shifts", "[video_core][ampere]") {
     // paraLLEl-RDP (NAK's bfm): BMSK.W R14, RZ, R8 = (1 << (R8 & 31)) - 1.
     const std::array<Instruction, 2> code{{

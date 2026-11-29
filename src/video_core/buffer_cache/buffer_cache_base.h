@@ -255,10 +255,17 @@ public:
 
     void TickFrame();
 
-    bool BindMultiRangeStorage(const Binding& binding, bool is_written,
+    /// Records the copies that return a compute dispatch's writes to multi-range storage buffers.
+    void FlushMultiRangeWrites() {
+        if constexpr (requires { runtime.FlushMultiRangeWrites(); }) {
+            runtime.FlushMultiRangeWrites();
+        }
+    }
+
+    bool BindMultiRangeStorage(const Binding& binding, bool is_written, bool is_compute,
                                std::span<const MultiRangeSegment> pool);
 
-    void ResolveMultiRangeStorage(Binding& binding, bool is_written,
+    void ResolveMultiRangeStorage(Binding& binding, bool is_written, bool is_compute,
                                   std::vector<MultiRangeSegment>& pool);
 
     void UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t size);

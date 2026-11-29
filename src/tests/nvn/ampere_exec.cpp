@@ -683,9 +683,10 @@ TEST_CASE("Ampere F2IP converts two floats to saturated bytes and packs them ove
 
 // Differential check against real hardware: EDEN_SASS_DIFF=<case file> from a sass_diff tool run
 // on an NVIDIA GPU (each case: one native instruction between a prologue loading R0-R79, P0-P6 and
-// UR0-UR15 from a slot per invocation and an epilogue storing them, with the hardware's result).
-// EDEN_SASS_DIFF_REPORT=<file> gets one line per case that differs; EDEN_SASS_DIFF_FILTER keeps
-// the cases whose disassembly contains it.
+// UR0-UR15 from a slot per invocation and an epilogue storing them, with the hardware's result;
+// memory instructions access a scratch area of the slot, and "[... lanes]" cases run the
+// instruction in only some lanes of each warp). EDEN_SASS_DIFF_REPORT=<file> gets one line per
+// case that differs; EDEN_SASS_DIFF_FILTER keeps the cases whose disassembly contains it.
 TEST_CASE("Ampere lowering matches the hardware on recorded instructions", "[nvn][sass_diff]") {
     const char* const path = std::getenv("EDEN_SASS_DIFF");
     if (path == nullptr) {
@@ -699,12 +700,14 @@ TEST_CASE("Ampere lowering matches the hardware on recorded instructions", "[nvn
     REQUIRE(file != nullptr);
     const auto read = [&](void* data, size_t size) { return std::fread(data, 1, size, file) == size; };
     std::array<char, 4> magic{};
-    std::array<u32, 6> header{};
+    std::array<u32, 7> header{};
     REQUIRE(read(magic.data(), magic.size()));
     REQUIRE(read(header.data(), sizeof(header)));
     REQUIRE(std::string_view{magic.data(), 4} == "SDIF");
+    REQUIRE(header[0] == 2);
     const u32 count = header[1], threads = header[2], groups = header[3], slot_bytes = header[4],
               output = header[5];
+    std::vector<u8> constants(header[6]);
     const char* const filter = std::getenv("EDEN_SASS_DIFF_FILTER");
     const char* const report_path = std::getenv("EDEN_SASS_DIFF_REPORT");
     std::FILE* const report = report_path ? std::fopen(report_path, "w") : nullptr;
@@ -719,6 +722,7 @@ TEST_CASE("Ampere lowering matches the hardware on recorded instructions", "[nvn
         REQUIRE(read(&word_count, 4));
         std::vector<Inst> program(word_count);
         REQUIRE(read(program.data(), word_count * sizeof(Inst)));
+        REQUIRE(read(constants.data(), constants.size()));
         REQUIRE(read(input.data(), data_size));
         REQUIRE(read(expected.data(), data_size));
         if (filter != nullptr && text.find(filter) == std::string::npos) {
@@ -726,7 +730,7 @@ TEST_CASE("Ampere lowering matches the hardware on recorded instructions", "[nvn
         }
         ++ran;
         std::vector<u8> slots = input;
-        const std::string error = rig->RunRaw(program, slots, slot_bytes, threads);
+        const std::string error = rig->RunRaw(program, slots, slot_bytes, threads, constants);
         if (!error.empty()) {
             ++failed;
             if (report) std::fprintf(report, "ERROR %s | %s\n", text.c_str(), error.c_str());
@@ -739,19 +743,34 @@ TEST_CASE("Ampere lowering matches the hardware on recorded instructions", "[nvn
             const u8* const want = expected.data() + size_t{lane} * slot_bytes + output;
             const u8* const got = slots.data() + size_t{lane} * slot_bytes + output;
             bool lane_bad = false;
-            for (u32 word = 0; word < 104; ++word) {
-                if (word == 87) continue;
+            // Words 0-103 of the output: R0-R79, P0-P6, UR0-UR15. Words 104-127 of the input: the
+            // scratch memory the memory instructions read and write. Words 128-134 here: UP0-UP6,
+            // input words 128-134 and output words 112-118.
+            // Divergent cases (word 87: the lane ran the instruction): a uniform register written
+            // there is the warp's on the hardware, the lane's here. Mesa NAK reads such a value
+            // after reconverging only through a (divergent) phi, so lanes that sat out are not
+            // compared there.
+            u32 lane_ran;
+            std::memcpy(&lane_ran, in + 87 * 4, 4);
+            for (u32 word = 0; word < 135; ++word) {
+                const bool uniform = (word >= 88 && word < 104) || word >= 128;
+                if (word == 87 || (lane_ran == 0 && uniform)) continue;
+                const ptrdiff_t at = word < 104   ? ptrdiff_t{word} * 4
+                                     : word < 128 ? ptrdiff_t{word} * 4 - output
+                                                  : ptrdiff_t{112 + word - 128} * 4;
                 u32 a, b;
-                std::memcpy(&a, want + word * 4, 4);
-                std::memcpy(&b, got + word * 4, 4);
+                std::memcpy(&a, want + at, 4);
+                std::memcpy(&b, got + at, 4);
                 if (a == b) continue;
                 lane_bad = true;
                 if (details.size() < 600) {
                     u32 original;
                     std::memcpy(&original, in + word * 4, 4);
-                    const std::string name = word < 80 ? fmt::format("R{}", word)
-                                             : word < 87 ? fmt::format("P{}", word - 80)
-                                                         : fmt::format("UR{}", word - 88);
+                    const std::string name = word < 80    ? fmt::format("R{}", word)
+                                             : word < 87  ? fmt::format("P{}", word - 80)
+                                             : word < 104 ? fmt::format("UR{}", word - 88)
+                                             : word < 128 ? fmt::format("mem+{:#x}", word * 4)
+                                                          : fmt::format("UP{}", word - 128);
                     details += fmt::format(" [lane {} {} in {:08x} hw {:08x} ours {:08x}]", lane, name,
                                            original, a, b);
                 }

@@ -718,7 +718,8 @@ void BufferCacheRuntime::ClearBuffer(VkBuffer dest_buffer, u32 offset, size_t si
     });
 }
 
-bool BufferCacheRuntime::BindMultiRangeStorageBuffer(u64 key, bool is_written) {
+bool BufferCacheRuntime::BindMultiRangeStorageBuffer(u64 key, bool is_written,
+                                                     bool copy_back_writes) {
     if (multi_range_sources.empty() || multi_range_total == 0) {
         return false;
     }
@@ -727,10 +728,17 @@ bool BufferCacheRuntime::BindMultiRangeStorageBuffer(u64 key, bool is_written) {
     if (ref.handle == VK_NULL_HANDLE) {
         return false;
     }
-    if (is_written && !ref.sparse) {
+    if (is_written && !ref.sparse && !copy_back_writes) {
         return false;
     }
-    if (ref.needs_gather) {
+    // Write ticks are per submission: a source written earlier in this one may have changed
+    // after the gathered copy was taken.
+    const u64 tick = scheduler.CurrentTick();
+    const bool written_now =
+        std::ranges::any_of(multi_range_sources, [tick](const MultiRangeSource& source) {
+            return source.write_tick >= tick;
+        });
+    if (!ref.sparse && (ref.needs_gather || is_written || written_now)) {
         PreCopyBarrier();
         VkDeviceSize dst_offset = 0;
         for (const MultiRangeSource& source : multi_range_sources) {
@@ -745,8 +753,38 @@ bool BufferCacheRuntime::BindMultiRangeStorageBuffer(u64 key, bool is_written) {
         PostCopyBarrier();
         multi_range_buffers.MarkGathered(key);
     }
+    if (is_written && !ref.sparse) {
+        VkDeviceSize gathered_offset = 0;
+        for (const MultiRangeSource& source : multi_range_sources) {
+            multi_range_writes.push_back(MultiRangeWrite{
+                .gathered = ref.handle,
+                .source = source.handle,
+                .gathered_offset = gathered_offset,
+                .source_offset = source.offset,
+                .size = source.size,
+            });
+            gathered_offset += source.size;
+        }
+    }
     guest_descriptor_queue.AddBuffer(ref.handle, ref.address, 0, ref.size);
     return true;
+}
+
+void BufferCacheRuntime::FlushMultiRangeWrites() {
+    if (multi_range_writes.empty()) {
+        return;
+    }
+    PreCopyBarrier();
+    for (const MultiRangeWrite& write : multi_range_writes) {
+        const std::array<VideoCommon::BufferCopy, 1> copy{VideoCommon::BufferCopy{
+            .src_offset = u64(write.gathered_offset),
+            .dst_offset = u64(write.source_offset),
+            .size = size_t(write.size),
+        }};
+        CopyBuffer(write.source, write.gathered, copy, false);
+    }
+    PostCopyBarrier();
+    multi_range_writes.clear();
 }
 
 void BufferCacheRuntime::BindIndexBuffer(PrimitiveTopology topology, IndexFormat index_format,
