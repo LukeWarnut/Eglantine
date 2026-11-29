@@ -587,3 +587,48 @@ TEST_CASE("Native register remaps survive the code layout", "[video_core][ampere
     Shader::Ampere::AppendNativeAddressMap(old_code, std::array<u32, 2>{0, 1});
     CHECK(Shader::Ampere::NativeRegisterRemaps(old_code).empty());
 }
+
+TEST_CASE("Native loop latches after EXIT keep the loop's exit code out of the loop",
+          "[video_core][ampere][logged_numeric]") {
+    // Mesa NAK's layout (P.T.'s probe_list_sg.frag): the loop's continue path jumps forward to
+    // a latch placed after EXIT, which jumps back to the header. The warp op after the loop must
+    // stay outside it, where every lane reaches it in the same pass.
+    const std::array<Instruction, 6> code{{
+        {{0x0f117810, 0xffffffff, 0x07ffe0ff, 0x000fc800}}, // IADD3 R17, R15, -0x1, RZ
+        {{0x0f00780c, 0x00000020, 0x03f41070, 0x000fda00}}, // ISETP.LT.U32.AND P2, PT, R15, 0x20, PT
+        {{0x00002947, 0x00000020, 0x03800000, 0x000fc200}}, // @P2 BRA +0x20 (the latch)
+        {{0x00007886, 0x00000000, 0x038e0100, 0x000fc400}}, // VOTEU.ANY UR0, UPT, PT
+        Exit,
+        {{0x00007947, 0xffffffa0, 0x0383ffff, 0x000fc200}}, // BRA -0x60 (the header)
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    INFO(lowered.error);
+    REQUIRE(lowered);
+    LoggedEnvironment env{lowered.instructions, RemapsAt(lowered, 0)};
+    Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool;
+    Shader::Maxwell::Flow::CFG cfg{env, flow_pool, Shader::Maxwell::Location{0x50}};
+    Shader::ObjectPool<IR::Inst> inst_pool;
+    Shader::ObjectPool<IR::Block> block_pool;
+    const auto program = Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg,
+                                                          Shader::HostTranslateInfo{});
+    INFO(IR::DumpProgram(program));
+    int loops = 0;
+    bool returned = false;
+    for (const auto& node : program.syntax_list) {
+        switch (node.type) {
+        case IR::AbstractSyntaxNode::Type::Loop:
+            ++loops;
+            break;
+        case IR::AbstractSyntaxNode::Type::Repeat:
+            --loops;
+            break;
+        case IR::AbstractSyntaxNode::Type::Return:
+            CHECK(loops == 0);
+            returned = true;
+            break;
+        default:
+            break;
+        }
+    }
+    CHECK(returned);
+}

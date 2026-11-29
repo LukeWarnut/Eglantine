@@ -330,8 +330,9 @@ bool NeedsLift(Node goto_stmt, Node label_stmt) noexcept {
 
 class GotoPass {
 public:
-    explicit GotoPass(Flow::CFG& cfg, ObjectPool<Statement>& stmt_pool, bool converge_exits_)
-        : pool{stmt_pool}, converge_exits{converge_exits_} {
+    explicit GotoPass(Flow::CFG& cfg, ObjectPool<Statement>& stmt_pool, bool converge_exits_,
+                      bool place_latches_)
+        : pool{stmt_pool}, converge_exits{converge_exits_}, place_latches{place_latches_} {
         std::vector gotos{BuildTree(cfg)};
         const auto end{gotos.rend()};
         for (auto goto_stmt = gotos.rbegin(); goto_stmt != end; ++goto_stmt) {
@@ -412,6 +413,69 @@ private:
         return gotos;
     }
 
+    // Blocks in address order, except for loop latches placed after the loop's exit (Mesa NAK
+    // puts them after EXIT): a block that only jumps back to an earlier block, entered from a
+    // single block between the two, moves to right after that block. Otherwise the backward goto
+    // makes the loop span everything up to the latch, the code after the loop's exit included,
+    // and lanes run that code (subgroup reductions among it) in whichever iteration each one
+    // left; the host does not reconverge them first.
+    std::vector<Flow::Block*> BlockOrder(Flow::Function& function) const {
+        std::vector<Flow::Block*> order;
+        order.reserve(function.blocks.size());
+        for (Flow::Block& block : function.blocks) {
+            order.push_back(&block);
+        }
+        if (!place_latches) {
+            return order;
+        }
+        ::Common::unordered_map<const Flow::Block*, u32> predecessor_count;
+        ::Common::unordered_map<const Flow::Block*, Flow::Block*> predecessor;
+        const auto add_edge{[&](Flow::Block* from, const Flow::Block* to) {
+            if (to != nullptr) {
+                ++predecessor_count[to];
+                predecessor[to] = from;
+            }
+        }};
+        for (Flow::Block* const block : order) {
+            switch (block->end_class) {
+            case Flow::EndClass::Branch:
+                if (block->cond != IR::Condition{false}) {
+                    add_edge(block, block->branch_true);
+                }
+                if (block->cond != IR::Condition{true}) {
+                    add_edge(block, block->branch_false);
+                }
+                break;
+            case Flow::EndClass::IndirectBranch:
+                for (const Flow::IndirectBranch& indirect : block->indirect_branches) {
+                    add_edge(block, indirect.block);
+                }
+                break;
+            case Flow::EndClass::Call:
+                add_edge(block, block->return_block);
+                break;
+            default:
+                break;
+            }
+        }
+        for (Flow::Block& latch : function.blocks) {
+            if (latch.end_class != Flow::EndClass::Branch || latch.cond != IR::Condition{true} ||
+                latch.branch_true == nullptr || latch.branch_true->begin >= latch.begin ||
+                predecessor_count[&latch] != 1) {
+                continue;
+            }
+            Flow::Block* const from{predecessor[&latch]};
+            if (from == &latch || from->begin < latch.branch_true->begin ||
+                from->begin >= latch.begin) {
+                continue;
+            }
+            const auto latch_it{std::ranges::find(order, &latch)};
+            order.erase(latch_it);
+            order.insert(std::next(std::ranges::find(order, from)), &latch);
+        }
+        return order;
+    }
+
     void BuildTree(Flow::CFG& cfg, Flow::Function& function, u32& label_id,
                    std::vector<Node>& gotos, Node function_insert_point,
                    std::optional<Node> return_label) {
@@ -420,13 +484,15 @@ private:
         ::Common::unordered_map<Flow::Block*, Node> local_labels;
         local_labels.reserve(function.blocks.size());
 
-        for (Flow::Block& block : function.blocks) {
+        const std::vector<Flow::Block*> order{BlockOrder(function)};
+        for (Flow::Block* const block : order) {
             Statement* const label{pool.Create(Label{}, label_id, &root_stmt)};
             const Node label_it{root.insert(function_insert_point, *label)};
-            local_labels.emplace(&block, label_it);
+            local_labels.emplace(block, label_it);
             ++label_id;
         }
-        for (Flow::Block& block : function.blocks) {
+        for (Flow::Block* const block_ptr : order) {
+            Flow::Block& block{*block_ptr};
             const Node label{local_labels.at(&block)};
             // Insertion point
             const Node ip{std::next(label)};
@@ -653,6 +719,7 @@ private:
     ObjectPool<Statement>& pool;
     Statement root_stmt{FunctionTag{}};
     bool converge_exits{};
+    bool place_latches{};
     std::optional<Node> exit_label;
 };
 
@@ -1026,7 +1093,8 @@ IR::AbstractSyntaxList BuildASL(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::
                                 const HostTranslateInfo& host_info) {
     ObjectPool<Statement> stmt_pool{64};
     const Stage stage{env.ShaderStage()};
-    GotoPass goto_pass{cfg, stmt_pool, stage == Stage::Task || stage == Stage::Mesh};
+    GotoPass goto_pass{cfg, stmt_pool, stage == Stage::Task || stage == Stage::Mesh,
+                       env.IsNativeProgram()};
     Statement& root{goto_pass.RootStatement()};
     IR::AbstractSyntaxList syntax_list;
     TranslatePass{inst_pool, block_pool, stmt_pool, env, root, syntax_list, host_info};
