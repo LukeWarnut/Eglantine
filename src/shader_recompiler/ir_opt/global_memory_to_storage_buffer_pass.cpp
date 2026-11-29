@@ -48,6 +48,8 @@ struct StorageInst {
     StorageBufferAddr storage_buffer;
     IR::Inst* inst;
     IR::Block* block;
+    /// The NVK cbuf handle word the address is built from, when it is one (see StorageOffset)
+    IR::Value nvk_handle{};
 };
 
 /// Bias towards a certain range of constant buffers when looking for storage buffers
@@ -500,9 +502,47 @@ std::optional<StorageBufferAddr> CbufWord(const IR::Inst* inst) {
     return StorageBufferAddr{.index = inst->Arg(0).U32(), .offset = inst->Arg(1).U32()};
 }
 
+/// The pointer an NVK handle was loaded through (LDG.E.64 Rh, [c[i][o] + n], then R2UR), as an
+/// indirect storage buffer: an NVK descriptor set, whose address the root constant buffer holds.
+std::optional<StorageBufferAddr> LoadedHandleWord(const IR::Inst* inst) {
+    while (inst->GetOpcode() == IR::Opcode::ShuffleIndex && !inst->Arg(0).IsImmediate()) {
+        inst = inst->Arg(0).InstRecursive();
+    }
+    if (inst->GetOpcode() != IR::Opcode::CompositeExtractU32x2 || !inst->Arg(1).IsImmediate() ||
+        inst->Arg(1).U32() != 0 || inst->Arg(0).IsImmediate()) {
+        return std::nullopt;
+    }
+    IR::Inst* const load{inst->Arg(0).InstRecursive()};
+    if (load->GetOpcode() != IR::Opcode::LoadGlobal64) {
+        return std::nullopt;
+    }
+    const std::optional<LowAddrInfo> holder_addr{TrackLowAddress(load)};
+    if (!holder_addr || holder_addr->value.IsImmediate() || holder_addr->imm_offset < 0 ||
+        !Common::IsAligned(holder_addr->imm_offset, 8)) {
+        return std::nullopt;
+    }
+    const IR::Inst* holder{holder_addr->value.InstRecursive()};
+    if (holder->GetOpcode() == IR::Opcode::CompositeExtractU32x2 && holder->Arg(1).IsImmediate() &&
+        holder->Arg(1).U32() == 0 && !holder->Arg(0).IsImmediate()) {
+        holder = holder->Arg(0).InstRecursive();
+    }
+    if ((holder->GetOpcode() != IR::Opcode::GetCbufU32 &&
+         holder->GetOpcode() != IR::Opcode::GetCbufU32x2) ||
+        !holder->Arg(0).IsImmediate() || !holder->Arg(1).IsImmediate() ||
+        !Common::IsAligned(holder->Arg(1).U32(), 8)) {
+        return std::nullopt;
+    }
+    return StorageBufferAddr{.index = holder->Arg(0).U32(),
+                             .offset = holder->Arg(1).U32(),
+                             .indirect = static_cast<u32>(holder_addr->imm_offset)};
+}
+
 /// The constant buffer word holding a Mesa NVK bindless cbuf handle (address >> 4 in its low
-/// bits) when `low_addr` is that handle's address, as the Ampere lowering builds it for cx[] reads
-std::optional<StorageBufferAddr> NvkCbufHandleWord(const IR::Value& low_addr, u32 depth = 0) {
+/// bits) when `low_addr` is that handle's address, as the Ampere lowering builds it for cx[] reads.
+/// A handle loaded from memory (ares' paraLLEl-RDP upload infos) is an indirect binding; `handle`
+/// then receives the loaded word.
+std::optional<StorageBufferAddr> NvkCbufHandleWord(const IR::Value& low_addr, u32 depth = 0,
+                                                   IR::Value* handle = nullptr) {
     if (low_addr.IsImmediate() || depth > 8) {
         return std::nullopt;
     }
@@ -512,17 +552,23 @@ std::optional<StorageBufferAddr> NvkCbufHandleWord(const IR::Value& low_addr, u3
             inst->Arg(1).U32() != 4) {
             return std::nullopt;
         }
-        const std::optional<StorageBufferAddr> word{CbufWord(inst->Arg(0).InstRecursive())};
+        std::optional<StorageBufferAddr> word{CbufWord(inst->Arg(0).InstRecursive())};
+        if (!word) {
+            word = LoadedHandleWord(inst->Arg(0).InstRecursive());
+        }
         if (!word || !Common::IsAligned(word->offset, 8)) {
             return std::nullopt;
+        }
+        if (handle) {
+            *handle = inst->Arg(0);
         }
         return word;
     }
     if (inst->GetOpcode() == IR::Opcode::IAdd32) {
-        if (const auto word = NvkCbufHandleWord(inst->Arg(0), depth + 1)) {
+        if (const auto word = NvkCbufHandleWord(inst->Arg(0), depth + 1, handle)) {
             return word;
         }
-        return NvkCbufHandleWord(inst->Arg(1), depth + 1);
+        return NvkCbufHandleWord(inst->Arg(1), depth + 1, handle);
     }
     return std::nullopt;
 }
@@ -1375,7 +1421,9 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
     // First try to find storage buffers in the NVN address
     const IR::U32 low_addr{low_addr_info->value};
     if (env.IsNativeProgram()) {
-        if (const std::optional<StorageBufferAddr> handle{NvkCbufHandleWord(low_addr)}) {
+        IR::Value handle_word;
+        if (const std::optional<StorageBufferAddr> handle{
+                NvkCbufHandleWord(low_addr, 0, &handle_word)}) {
             // A uniform buffer read through its NVK cbuf handle (see StorageOffset).
             if (IsGlobalMemoryWrite(inst)) {
                 info.writes.insert(*handle);
@@ -1385,6 +1433,7 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
                 .storage_buffer{*handle},
                 .inst = &inst,
                 .block = &block,
+                .nvk_handle = handle_word,
             });
             return;
         }
@@ -1529,23 +1578,25 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
 }
 
 /// Returns the offset in indices (not bytes) for an equivalent storage instruction
-IR::U32 StorageOffset(IR::Block& block, IR::Inst& inst, StorageBufferAddr buffer, u32 alignment) {
+IR::U32 StorageOffset(IR::Block& block, IR::Inst& inst, StorageBufferAddr buffer, u32 alignment,
+                      const IR::Value& nvk_handle) {
     IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
     IR::U32 offset;
-    bool nvk_handle{};
     if (const std::optional<LowAddrInfo> low_addr{TrackLowAddress(&inst)}) {
         offset = low_addr->value;
         if (low_addr->imm_offset != 0) {
             offset = ir.IAdd(offset, ir.Imm32(low_addr->imm_offset));
         }
-        nvk_handle = NvkCbufHandleWord(low_addr->value) == buffer;
     } else {
         offset = ir.UConvert(32, IR::U64{inst.Arg(0)});
     }
     // Subtract the least significant 32 bits from the guest offset. The result is the storage
-    // buffer offset in bytes.
-    IR::U32 low_cbuf{ir.GetCbuf(ir.Imm32(buffer.index), ir.Imm32(buffer.offset))};
-    if (nvk_handle) {
+    // buffer offset in bytes. A handle loaded from memory is the loaded word itself (its load is
+    // already a storage buffer load here).
+    IR::U32 low_cbuf{!nvk_handle.IsEmpty() && buffer.indirect != ~0U
+                         ? IR::U32{nvk_handle}
+                         : ir.GetCbuf(ir.Imm32(buffer.index), ir.Imm32(buffer.offset))};
+    if (!nvk_handle.IsEmpty()) {
         // The word is an NVK cbuf handle, the address >> 4 (decoded by the buffer cache).
         low_cbuf = IR::U32{ir.ShiftLeftLogical(low_cbuf, ir.Imm32(4))};
     }
@@ -2183,8 +2234,9 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
         const IR::U32 index{IR::Value{static_cast<u32>(info.set.index_of(it))}};
         IR::Block* const block{storage_inst.block};
         IR::Inst* const inst{storage_inst.inst};
-        const IR::U32 offset{
-            StorageOffset(*block, *inst, storage_buffer, u32(host_info.min_ssbo_alignment))};
+        const IR::U32 offset{StorageOffset(*block, *inst, storage_buffer,
+                                           u32(host_info.min_ssbo_alignment),
+                                           storage_inst.nvk_handle)};
         Replace(*block, *inst, index, offset);
     }
 }

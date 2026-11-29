@@ -616,6 +616,19 @@ TEST_CASE("Ampere SHF.R.W.U32.HI lowers to a right shift", "[video_core][ampere]
     CHECK((left_shift & 0xff) == 3);
     CHECK(((left_shift >> 8) & 0xff) == 1);
     CHECK(((left_shift >> 20) & 0x7ffff) == 8);
+
+    // SHF.L.W.U64 R73, R70, 0x4, RZ (ares' paraLLEl-RDP): the low word is R70 << 4.
+    const std::array<Instruction, 2> u64_code{{
+        {{0x46497819, 0x00000004, 0x00000aff, 0x000fc600}},
+        EXIT,
+    }};
+    const auto u64_left = LowerToMaxwell(u64_code);
+    REQUIRE(static_cast<bool>(u64_left));
+    const u64 u64_shift = FindMaxwell(u64_left, 0x384, 52);
+    REQUIRE(u64_shift != 0);
+    CHECK((u64_shift & 0xff) == 0x49);
+    CHECK(((u64_shift >> 8) & 0xff) == 0x46);
+    CHECK(((u64_shift >> 20) & 0x7ffff) == 4);
 }
 
 TEST_CASE("Ampere BRA on a uniform predicate branches on the condition code", "[video_core][ampere]") {

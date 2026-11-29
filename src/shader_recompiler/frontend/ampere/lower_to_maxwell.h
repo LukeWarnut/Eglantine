@@ -3647,8 +3647,11 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                 break;
             }
             // SHF.L low word with a zero high word: a left shift, the same for either signedness.
+            // Below 32 the low word is Ra << n for the 64-bit types too (ares' paraLLEl-RDP:
+            // SHF.L.W.U64 R73, R70, 0x4, RZ).
             if (!insn.Bits(80, 1) && !insn.Bits(76, 1) && insn.Bits(64, 8) == 255 &&
-                (insn.Bits(73, 2) == 3 || is_signed) && wrap_ok && insn.words[1] <= 32) {
+                (insn.Bits(73, 2) == 3 || is_signed || insn.words[1] < 32) && wrap_ok &&
+                insn.words[1] <= 32) {
                 emit(base(0x3848000000000000ULL) | (u64{insn.Bits(24, 8)} << 8) | (u64{insn.words[1]} << 20));
                 break;
             }
