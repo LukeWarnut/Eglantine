@@ -75,9 +75,17 @@ public:
     /// submit deferred work (logged every 2 s while it waits). False only when the back thread
     /// is not running, so nothing will submit it: the caller then submits it itself.
     bool WaitSubmitted(u64 tick);
-    /// Whether everything up to tick has been handed to the worker for submission.
+    /// Whether everything up to tick has been handed to the worker for submission. A tick is
+    /// allocated (CurrentTick) before its submit closure is recorded and dispatched; a waiter
+    /// must not treat that window as submitted or it can block on a timeline value that was
+    /// never queued.
     [[nodiscard]] bool IsSubmitted(u64 tick) const noexcept {
-        return tick < master_semaphore->CurrentTick();
+        return tick < submitted_ticks.Value();
+    }
+
+    /// Whether any command, batched upload, or deferred clear is recorded for the current tick.
+    [[nodiscard]] bool HasPendingCommands() const noexcept {
+        return commands_pending || uploads_pending || deferred_clear.framebuffer != nullptr;
     }
 
     /// Nx2Perf submit_while_waited: FlushWork counts its draws; only a submission (Flush,
@@ -135,6 +143,11 @@ public:
         storage_writes_unordered = true;
     }
 
+    /// A draw in the active render pass used transform feedback (EndRenderPass needs XFB barrier).
+    void NoteTransformFeedback() noexcept {
+        render_pass_used_xfb = true;
+    }
+
     /// A draw wrote storage since the last memory barrier after all graphics stages: a host
     /// indirect draw reading GPU-written arguments needs one first (ReadyIndirectRecord).
     bool StorageWritesUnordered() const {
@@ -166,10 +179,13 @@ public:
     }
 
     /// A guest wait-for-idle while the render pass is active: its barrier is recorded when the
-    /// pass ends instead of ending it now. Draws of the pass are ordered with each other by
-    /// rasterization order already; only work outside the pass needs the barrier.
+    /// pass ends instead of ending it now, unless a later draw in the pass writes storage.
     void DeferWaitForIdle(VkPipelineStageFlags stages) {
         deferred_wfi_stages |= stages;
+    }
+
+    [[nodiscard]] bool HasDeferredWaitForIdle() const {
+        return deferred_wfi_stages != 0;
     }
 
     /// Returns true when a render pass is currently active in the scheduler state.
@@ -219,6 +235,12 @@ public:
     /// point, which Vulkan specifies unbinds all descriptor buffers across all bind points).
     void InvalidateDescriptorBuffer() {
         state.descriptor_buffer_bound = false;
+        state.rescaling_defined = false;
+    }
+
+    /// Marks push-constant rescaling state as disturbed (e.g. after compute push constants)
+    /// without disturbing bound descriptor buffers.
+    void InvalidateRescaling() noexcept {
         state.rescaling_defined = false;
     }
 
@@ -300,13 +322,10 @@ public:
     template <typename T>
         requires std::is_invocable_v<T, vk::CommandBuffer>
     void RecordBeforeRenderPass(PrePassStage stage, T&& c) {
-        auto command = [command = std::move(c)](vk::CommandBuffer cmdbuf, vk::CommandBuffer) {
-            command(cmdbuf);
-        };
         auto& chunks = pre_pass_chunks[static_cast<size_t>(stage)];
-        if (chunks.empty() || !chunks.back()->Record(command)) {
+        if (chunks.empty() || !chunks.back()->Record<true>(c)) {
             chunks.push_back(TakeReserveChunk());
-            (void)chunks.back()->Record(command);
+            (void)chunks.back()->Record<true>(c);
         }
     }
 
@@ -323,6 +342,10 @@ public:
                 FlushUploads();
             }
             if (chunk->Record<true>(c)) {
+                return;
+            }
+            if (pass_held && HoldFullPassChunk()) {
+                (void)chunk->Record<true>(c);
                 return;
             }
             DispatchWork();
@@ -348,6 +371,10 @@ public:
             VideoCommon::GpuSplit::CheckOwner("Scheduler::RecordState");
         }
         if (!chunk->Record<true>(command)) {
+            if (pass_held && HoldFullPassChunk()) {
+                (void)chunk->Record<true>(command);
+                return;
+            }
             DispatchWork();
             (void)chunk->Record<true>(command);
         }
@@ -387,11 +414,35 @@ public:
     /// wait for the recording thread to submit the tick instead, and give up after 20 ms (it may
     /// be waiting for them).
     void Wait(u64 tick, double target_fps = 0.0, bool may_flush = true) {
-        if (tick > 0 && (may_flush || WaitForSubmission(tick))) {
-            if (tick >= master_semaphore->CurrentTick()) {
-                Flush();
+        vk::Check(TryWait(tick, target_fps, may_flush));
+    }
+
+    [[nodiscard]] VkResult TryWait(u64 tick, double target_fps = 0.0, bool may_flush = true) {
+        auto& split = VideoCommon::GpuSplit::Get();
+        if (tick > 0 && !VideoCommon::GpuSplit::OwnsScheduler() && split.Active()) {
+            // Only the back records into the scheduler. Asking it to submit a deferred tick and
+            // waiting on the timeline keeps this thread out of its open command chunk; a flush
+            // from here can land the submit closure in a chunk the worker already ended (GPU
+            // idle, timeline never signalled).
+            split.RequestIdleHook();
+            if (!WaitSubmitted(tick) && !split.BackRunning() &&
+                tick >= master_semaphore->CurrentTick()) {
+                if (const VkResult result = FlushForWait(tick); result != VK_SUCCESS) {
+                    return result;
+                }
             }
-            master_semaphore->Wait(tick);
+            if (const VkResult result = master_semaphore->TryWait(tick); result != VK_SUCCESS) {
+                return result;
+            }
+        } else if (tick > 0 && (may_flush || WaitForSubmission(tick))) {
+            if (tick >= master_semaphore->CurrentTick()) {
+                if (const VkResult result = FlushForWait(tick); result != VK_SUCCESS) {
+                    return result;
+                }
+            }
+            if (const VkResult result = master_semaphore->TryWait(tick); result != VK_SUCCESS) {
+                return result;
+            }
         }
         if (Settings::values.use_speed_limit.GetValue() && target_fps > 0.0) {
             auto now = std::chrono::steady_clock::now();
@@ -418,6 +469,7 @@ public:
                 start_time = now;
             }
         }
+        return VK_SUCCESS;
     }
 
     /// Returns the master timeline semaphore.
@@ -428,6 +480,8 @@ public:
     std::mutex submit_mutex;
 
 private:
+    [[nodiscard]] VkResult FlushForWait(u64 tick);
+
     std::chrono::steady_clock::time_point last_flush{};
     bool flush_pending{};
     bool commands_pending{};
@@ -438,7 +492,7 @@ private:
     public:
         virtual ~Command() = default;
 
-        virtual void Execute(vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) const = 0;
+        virtual void Execute(vk::CommandBuffer cmdbuf, Scheduler& scheduler) const = 0;
 
         Command* GetNext() const {
             return next;
@@ -461,12 +515,11 @@ private:
         TypedCommand(TypedCommand&&) = delete;
         TypedCommand& operator=(TypedCommand&&) = delete;
 
-        void Execute(vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) const override {
-
+        void Execute(vk::CommandBuffer cmdbuf, Scheduler& scheduler) const override {
             if constexpr (SingleBuffer) {
                 command(cmdbuf);
             } else {
-                command(cmdbuf, upload_cmdbuf);
+                command(cmdbuf, scheduler.EnsureUploadCommandBuffer());
             }
         }
 
@@ -476,7 +529,7 @@ private:
 
     class CommandChunk final {
     public:
-        void ExecuteAll(vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf);
+        void ExecuteAll(vk::CommandBuffer cmdbuf, Scheduler& scheduler);
 
         template <bool SingleBuffer = false, typename T>
         bool Record(T& command) {
@@ -553,6 +606,10 @@ private:
 
     void AllocateWorkerCommandBuffer();
 
+    /// Worker thread only: lazily allocates and begins current_upload_cmdbuf with its leading
+    /// ALL_COMMANDS -> TRANSFER dependency on first reordered buffer upload in a submission.
+    vk::CommandBuffer EnsureUploadCommandBuffer();
+
     u64 SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore);
 
     void AllocateNewContext();
@@ -593,6 +650,7 @@ private:
 private:
     FragmentBarrierState fragment_barrier;
     bool render_pass_has_stores{};
+    bool render_pass_used_xfb{};
     bool storage_writes_unordered{};
     bool render_pass_depth_written{};
     VkPipelineStageFlags deferred_wfi_stages{}; ///< DeferWaitForIdle: barrier due at the pass end
@@ -605,8 +663,9 @@ private:
 
     VideoCommon::QueryCacheBase<QueryCacheParams>* query_cache = nullptr;
 
-    vk::CommandBuffer current_cmdbuf;
-    vk::CommandBuffer current_upload_cmdbuf;
+    vk::CommandBuffer::ComputeBinding worker_compute_binding;
+    vk::CommandBuffer current_cmdbuf{};
+    vk::CommandBuffer current_upload_cmdbuf{};
 
     DeferredClear deferred_clear;
 

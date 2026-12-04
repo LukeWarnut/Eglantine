@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "common/assert.h"
+#include "common/game_ids.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "shader_recompiler/exception.h"
@@ -137,6 +138,7 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
     }
     if ((argument >> 3) & 1) {
         const u32 reduction = (argument >> 9) & 7;
+        Tegra::Nx2NoteSemaphoreRelease(address, sizeof(u32));
         rasterizer->SignalFence([this, address, payload, reduction] {
             const u32 value = ReduceSemaphore(reduction, false,
                                               memory_manager.Read<u32>(address), payload);
@@ -463,6 +465,9 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     Tegra::Nx2SemaphoreWaiters::Get().Note(
                         *device, payload, Tegra::Nx2SemaphoreWaiters::Event::Queued);
                 }
+                if (flags & ((1U << 26) | (1U << 19))) {
+                    Tegra::Nx2NoteSemaphoreRelease(address, sizeof(u32));
+                }
                 if (flags & (1U << 26)) {
                     rasterizer->SignalFence([this, address, payload, flags] {
                         const u32 value = ReduceSemaphore((flags >> 20) & 7, (flags >> 24) & 1,
@@ -580,6 +585,9 @@ void KeplerCompute::CallMethod(Core::System& system, u32 method, u32 method_argu
                         .exec_address = upload_state.ExecTargetAddress(),
                         .copy_size = upload_state.GetUploadSize(),
                         .was_dirty = upload_dirty};
+        if (uploads.size() >= MaxPendingUploads) {
+            uploads.erase(uploads.begin(), uploads.begin() + MaxPendingUploads / 2);
+        }
         uploads.push_back(info);
         upload_state.ProcessExec(regs.exec_upload.linear != 0);
         break;
@@ -799,6 +807,7 @@ void KeplerCompute::CaptureDispatchAfter() {
 }
 
 bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& qmd) {
+    uploads.clear();
     launch_description = {};
     launch_description.grid_dim_x.Assign(qmd[12]);
     launch_description.grid_dim_y.Assign(qmd[13] & 0xffff);
@@ -1356,7 +1365,8 @@ bool KeplerCompute::ProcessOcarinaUpscale(u64 program_id, u64 native_key, u64 sh
         const char* env = std::getenv("EDEN_NX2_OOT_AA");
         return env != nullptr && env[0] == '0';
     }();
-    if (program_id != ProgramId || (!input_pass && !output_pass) || (!dlss && !copy_aa)) {
+    if (program_id != Common::GameIds::OcarinaOfTimeProgramId || (!input_pass && !output_pass) ||
+        (!dlss && !copy_aa)) {
         return false;
     }
     const auto& cbuf = launch_description.const_buffer_config[0];
@@ -1642,7 +1652,8 @@ bool KeplerCompute::UpscaleInsteadOfNativeProgram() {
                (cross_a > cross_b ? cross_a - cross_b : cross_b - cross_a) * 32 <= cross_a;
     };
     std::optional<Texture::TICEntry> input = image(0x90), output = image(0xa0);
-    const bool starfox_conversion = Settings::GetCurrentProgramID() == 0x0400E88025B1A000ULL &&
+    const bool starfox_conversion =
+        Settings::GetCurrentProgramID() == Common::GameIds::StarFoxProgramId &&
         input && output && input->format == Texture::TextureFormat::R16G16B16A16 &&
         output->format == Texture::TextureFormat::A2B10G10R10 &&
         input->Width() == 1600 && input->Height() == 900 &&
@@ -1680,6 +1691,37 @@ bool KeplerCompute::UpscaleInsteadOfNativeProgram() {
             if (input) break;
         }
     }
+    if (!have_pair && !(has_program_handles && input)) {
+        // Named slots holding images of different formats (Orchid's converting pair, from zortos293
+        // 0f9b1c31e): the output at least as large as the input, both formats ones the blit takes
+        // (else the search goes on, and the generic scan below still runs).
+        const auto blittable = [](const Texture::TICEntry& tic, bool as_input) {
+            switch (tic.format) {
+            case Texture::TextureFormat::A2B10G10R10:
+            case Texture::TextureFormat::A8B8G8R8:
+            case Texture::TextureFormat::B10G11R11:
+            case Texture::TextureFormat::R16G16B16A16:
+                return true;
+            case Texture::TextureFormat::E5B9G9R9:
+                return as_input;
+            default:
+                return false;
+            }
+        };
+        for (const auto& [from, to] : {std::pair{0x90U, 0xa0U}, {0x328U, 0x348U}, {0x60U, 0x70U}}) {
+            const auto in = image(from), out = image(to);
+            if (in && out && blittable(*in, true) && blittable(*out, false) &&
+                in->Address() != 0 && out->Address() != 0 && in->Address() != out->Address() &&
+                in->IsBlockLinear() && out->IsBlockLinear() && in->Width() >= 64 &&
+                out->Width() >= in->Width() && out->Height() >= in->Height() &&
+                out->Width() <= in->Width() * 4) {
+                input = in;
+                output = out;
+                have_pair = true;
+                break;
+            }
+        }
+    }
     if (!have_pair && !has_program_handles && !upscale_pair(input, output, false)) {
         input.reset();
         output.reset();
@@ -1705,8 +1747,30 @@ bool KeplerCompute::UpscaleInsteadOfNativeProgram() {
         }
         return false;
     };
-    if (!input || !output)
+    if (!input || !output) {
+        // Describe what was there, so a new game's pair can be told apart from its other images.
+        const auto describe = [&](u32 offset) {
+            const auto tic = image(offset);
+            return tic ? fmt::format(" +{:#x}:{:#x} {}x{} f{:#x}{}", offset, tic->Address(), tic->Width(),
+                                     tic->Height(), static_cast<u32>(tic->format.Value()),
+                                     tic->IsBlockLinear() ? "" : " pitch")
+                       : std::string{};
+        };
+        std::string reads_text, stores_text, slots_text;
+        if (has_program_handles) {
+            const auto& [reads, stores] = NativeImageHandles(regs.code_loc.Address());
+            for (const u32 read : reads) reads_text += describe(read);
+            for (const u32 store : stores) stores_text += describe(store);
+        }
+        for (u32 offset = 0x60; offset < 0x120; offset += 0x10) slots_text += describe(offset);
+        slots_text += describe(0x328) + describe(0x348);
+        static std::unordered_set<GPUVAddr> described;
+        if (described.insert(regs.code_loc.Address()).second && described.size() <= 32) {
+            LOG_INFO(HW_GPU, "Upscale fallback candidates for {:#x}: reads[{} ] stores[{} ] slots[{} ]",
+                     regs.code_loc.Address(), reads_text, stores_text, slots_text);
+        }
         return skip("no input/output image pair in the program's handles or cbuf0+0x80..0x11c");
+    }
     using RTFormat = Tegra::RenderTargetFormat;
     const auto blit_format = [](const Texture::TICEntry& tic) -> std::optional<RTFormat> {
         switch (tic.format) {
@@ -2079,8 +2143,7 @@ bool KeplerCompute::UpscaleFromConstBuffers() {
 // frame's latest depth-tested draw, into those images instead. Copying the accumulation image
 // into the output feeds the history back into itself and blows out to white.
 bool KeplerCompute::CopySceneForStarFoxCutsceneNetwork() {
-    constexpr u64 StarFoxProgramId = 0x0400E88025B1A000ULL;
-    if (Settings::GetCurrentProgramID() != StarFoxProgramId) {
+    if (Settings::GetCurrentProgramID() != Common::GameIds::StarFoxProgramId) {
         return false;
     }
     if (!(launch_description.const_buffer_enable_mask & 1)) {
@@ -2188,7 +2251,12 @@ void KeplerCompute::ProcessLaunch() {
     const GPUVAddr launch_desc_loc = regs.launch_desc_loc.Address();
     memory_manager.ReadBlockUnsafe(launch_desc_loc, &launch_description,
                                    LaunchParams::NUM_LAUNCH_PARAMETERS * sizeof(u32));
-    rasterizer->DispatchCompute();
+    try {
+        rasterizer->DispatchCompute();
+    } catch (const Shader::Exception& error) {
+        LOG_DEBUG(HW_GPU, "Skipping rejected compute dispatch at {:#x}: {}",
+                  regs.code_loc.Address(), error.what());
+    }
 }
 
 Texture::TICEntry KeplerCompute::GetTICEntry(u32 tic_index) const {

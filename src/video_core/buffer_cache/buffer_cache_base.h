@@ -352,7 +352,7 @@ public:
 
     void UpdateComputeBuffers();
 
-    void BindHostGeometryBuffers(bool is_indexed);
+    void BindHostGeometryBuffers(bool is_indexed, bool use_generated_indices = false);
 
     void BindHostStageBuffers(size_t stage);
 

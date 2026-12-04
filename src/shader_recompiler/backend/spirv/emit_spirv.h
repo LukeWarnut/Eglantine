@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "common/common_types.h"
@@ -28,12 +30,14 @@ struct RescalingLayout {
     alignas(16) std::array<u32, NUM_TEXTURE_SCALING_WORDS> rescaling_textures;
     alignas(16) std::array<u32, NUM_IMAGE_SCALING_WORDS> rescaling_images;
     u32 down_factor;
+    alignas(16) std::array<u32, NUM_TEXTURE_SCALING_WORDS> rectangle_textures;
 };
 struct RenderAreaLayout {
     std::array<f32, 4> render_area;
 };
 constexpr u32 RESCALING_LAYOUT_WORDS_OFFSET = offsetof(RescalingLayout, rescaling_textures);
 constexpr u32 RESCALING_LAYOUT_DOWN_FACTOR_OFFSET = offsetof(RescalingLayout, down_factor);
+constexpr u32 RECTANGLE_TEXTURES_OFFSET = offsetof(RescalingLayout, rectangle_textures);
 constexpr u32 RENDERAREA_LAYOUT_OFFSET = offsetof(RenderAreaLayout, render_area);
 
 [[nodiscard]] std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings);
@@ -41,6 +45,18 @@ constexpr u32 RENDERAREA_LAYOUT_OFFSET = offsetof(RenderAreaLayout, render_area)
     Bindings binding;
     return EmitSPIRV(profile, {}, program, binding);
 }
+
+struct EmitError {
+    enum class Kind { NotImplemented, Logic, Runtime, Other };
+    Kind kind;
+    std::string message;
+};
+
+/// Returns an error when the emitter rejects a program. Code and bindings change only on success.
+[[nodiscard]] std::optional<EmitError> TryEmitSPIRV(const Profile& profile,
+                                                   const RuntimeInfo& runtime_info,
+                                                   IR::Program& program, Bindings& bindings,
+                                                   std::vector<u32>& code);
 
 /// Words per lane in the buffer of EmitCooperativeHmmaTest: the guest registers a0 a1 a2 a3 b0 b1
 /// c0 c1 as input, then d0 d1 as output.

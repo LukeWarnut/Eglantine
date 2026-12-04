@@ -84,7 +84,7 @@ const T& As(const VkBaseInStructure& base) {
 bool DescribeStages(KeyWriter& key, std::span<const VkPipelineShaderStageCreateInfo> stages) {
     key.Add(static_cast<u32>(stages.size()));
     for (const VkPipelineShaderStageCreateInfo& stage : stages) {
-        if (stage.pNext != nullptr || stage.flags != 0 || stage.pSpecializationInfo != nullptr ||
+        if (stage.flags != 0 || stage.pSpecializationInfo != nullptr ||
             std::strcmp(stage.pName, "main") != 0) {
             return false;
         }
@@ -92,6 +92,17 @@ bool DescribeStages(KeyWriter& key, std::span<const VkPipelineShaderStageCreateI
         // The handle stands for the SPIR-V: the cache keeps the module alive with its key, so the
         // handle cannot be given to another module.
         key.AddHandle(stage.module);
+        u32 subgroup_size = 0;
+        if (stage.pNext != nullptr) {
+            const auto& next = *static_cast<const VkBaseInStructure*>(stage.pNext);
+            if (next.sType != VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT ||
+                next.pNext != nullptr) {
+                return false;
+            }
+            subgroup_size = As<VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT>(next)
+                                .requiredSubgroupSize;
+        }
+        key.Add(subgroup_size);
     }
     return true;
 }
@@ -236,7 +247,45 @@ bool DescribeMultisample(KeyWriter& key, const VkPipelineMultisampleStateCreateI
     }
     key.Add(ci->alphaToCoverageEnable);
     key.Add(ci->alphaToOneEnable);
-    return ci->pNext == nullptr;
+    return ForEachNext(ci->pNext, [&](const VkBaseInStructure& next) {
+        key.Add(next.sType);
+        switch (next.sType) {
+        case VK_STRUCTURE_TYPE_PIPELINE_COVERAGE_TO_COLOR_STATE_CREATE_INFO_NV: {
+            const auto& coverage = As<VkPipelineCoverageToColorStateCreateInfoNV>(next);
+            key.Add(coverage.flags);
+            key.Add(coverage.coverageToColorEnable);
+            key.Add(coverage.coverageToColorLocation);
+            return true;
+        }
+        case VK_STRUCTURE_TYPE_PIPELINE_COVERAGE_MODULATION_STATE_CREATE_INFO_NV: {
+            const auto& modulation = As<VkPipelineCoverageModulationStateCreateInfoNV>(next);
+            key.Add(modulation.flags);
+            key.Add(modulation.coverageModulationMode);
+            key.Add(modulation.coverageModulationTableEnable);
+            key.Add(modulation.coverageModulationTableCount);
+            for (u32 i = 0; i < modulation.coverageModulationTableCount; ++i) {
+                key.AddFloat(modulation.pCoverageModulationTable[i]);
+            }
+            return true;
+        }
+        case VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT: {
+            const auto& state = As<VkPipelineSampleLocationsStateCreateInfoEXT>(next);
+            const auto& locations = state.sampleLocationsInfo;
+            key.Add(state.sampleLocationsEnable);
+            key.Add(locations.sampleLocationsPerPixel);
+            key.Add(locations.sampleLocationGridSize.width);
+            key.Add(locations.sampleLocationGridSize.height);
+            key.Add(locations.sampleLocationsCount);
+            for (u32 i = 0; i < locations.sampleLocationsCount; ++i) {
+                key.AddFloat(locations.pSampleLocations[i].x);
+                key.AddFloat(locations.pSampleLocations[i].y);
+            }
+            return true;
+        }
+        default:
+            return false;
+        }
+    });
 }
 
 bool DescribeDepthStencil(KeyWriter& key, const VkPipelineDepthStencilStateCreateInfo* ci) {

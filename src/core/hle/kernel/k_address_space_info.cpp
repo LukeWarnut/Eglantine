@@ -10,6 +10,7 @@
 #include <array>
 
 #include "common/assert.h"
+#include "common/game_ids.h"
 #include "common/literals.h"
 #include "core/hle/kernel/k_address_space_info.h"
 
@@ -60,7 +61,14 @@ std::size_t KAddressSpaceInfo::GetAddressSpaceStart(size_t width, KAddressSpaceI
     return GetAddressSpaceInfo(width, type).address;
 }
 
-std::size_t KAddressSpaceInfo::GetAddressSpaceSize(size_t width, KAddressSpaceInfo::Type type) {
+std::size_t KAddressSpaceInfo::GetAddressSpaceSize(size_t width, KAddressSpaceInfo::Type type,
+                                               u64 program_id) {
+    // Xenoblade Chronicles 2 Nintendo Switch 2 Edition reserves two 60 GiB ranges from its alias
+    // region during startup.
+    if (width == 39 && type == Type::Alias &&
+        program_id == Common::GameIds::XenobladeChronicles2ProgramId) {
+        return 128_GiB;
+    }
     return GetAddressSpaceInfo(width, type).size;
 }
 

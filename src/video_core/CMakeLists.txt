@@ -35,6 +35,7 @@ add_library(video_core STATIC
     buffer_cache/buffer_cache_base.h
     buffer_cache/buffer_cache.cpp
     buffer_cache/buffer_cache.h
+    buffer_cache/download_coalesce.h
     buffer_cache/memory_tracker_base.h
     buffer_cache/usage_tracker.h
     buffer_cache/virtual_range_cache.h
@@ -176,6 +177,8 @@ add_library(video_core STATIC
     nx2.h
     nx2_debug_control.cpp
     nx2_debug_control.h
+    nx2_resource_trace.cpp
+    nx2_resource_trace.h
     nx2_diag.h
     nx2_gpu_latency.h
     nx2_profile.h
@@ -379,6 +382,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_multi_range_buffer.cpp
     renderer_vulkan/vk_multi_range_buffer.h
     renderer_vulkan/vk_master_semaphore.cpp
+    renderer_vulkan/vk_master_semaphore_init.cpp
     renderer_vulkan/vk_master_semaphore.h
     renderer_vulkan/vk_pipeline_cache.cpp
     renderer_vulkan/vk_pipeline_cache.h
@@ -398,6 +402,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_resource_pool.h
     renderer_vulkan/vk_scheduler.cpp
     renderer_vulkan/vk_scheduler.h
+    renderer_vulkan/end_renderpass_barriers.h
     renderer_vulkan/fragment_barrier_state.h
     renderer_vulkan/vk_shader_util.cpp
     renderer_vulkan/vk_shader_util.h
@@ -406,6 +411,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_state_tracker.cpp
     renderer_vulkan/vk_state_tracker.h
     renderer_vulkan/vk_swapchain.cpp
+    renderer_vulkan/vk_swapchain_legacy.cpp
+    renderer_vulkan/vk_swapchain_present.cpp
     renderer_vulkan/vk_swapchain.h
     renderer_vulkan/vk_texture_cache.cpp
     renderer_vulkan/vk_texture_cache.h
@@ -459,6 +466,8 @@ add_library(video_core STATIC
     texture_cache/accelerated_swizzle.h
     texture_cache/decode_bc.cpp
     texture_cache/decode_bc.h
+    texture_cache/decode_etc.cpp
+    texture_cache/decode_etc.h
     texture_cache/descriptor_table.h
     texture_cache/formatter.cpp
     texture_cache/formatter.h
@@ -492,6 +501,7 @@ add_library(video_core STATIC
     textures/workers.h
     transform_feedback.cpp
     transform_feedback.h
+    vertex_input_cache.h
     video_core.cpp
     video_core.h
 )
@@ -687,12 +697,36 @@ else()
 
     target_compile_options(video_core PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-sign-conversion>)
 
+    # These graphics sources report recoverable failures through status APIs.
+    set_property(SOURCE
+        host1x/codecs/decoder.cpp
+        host1x/codecs/h264.cpp
+        host1x/codecs/vp8.cpp
+        host1x/codecs/vp9.cpp
+        host1x/ffmpeg.cpp
+        host1x/control.cpp
+        host1x/gpu_device_memory_manager.cpp
+        host1x/host1x.cpp
+        host1x/nvdec.cpp
+        host1x/nx2_video_decoder.cpp
+        host1x/syncpoint_manager.cpp
+        host1x/vic.cpp
+        renderer_vulkan/vk_master_semaphore.cpp
+        renderer_vulkan/vk_render_pass_cache.cpp
+        renderer_vulkan/vk_swapchain.cpp
+        renderer_vulkan/vk_swapchain_present.cpp
+        vulkan_common/vulkan_library.cpp
+        vulkan_common/vulkan_instance.cpp
+        vulkan_common/vulkan_surface.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions
+    )
+
     # xbyak
     set_source_files_properties(macro/macro_jit_x64.cpp PROPERTIES COMPILE_OPTIONS "-Wno-conversion;-Wno-shadow")
 
     # Get around GCC failing with intrinsics in Debug
     if (CXX_GCC AND CMAKE_BUILD_TYPE MATCHES "Debug")
-        set_source_files_properties(host1x/vic.cpp PROPERTIES COMPILE_OPTIONS "-O2")
+        set_property(SOURCE host1x/vic.cpp APPEND PROPERTY COMPILE_OPTIONS -O2)
     endif()
 endif()
 

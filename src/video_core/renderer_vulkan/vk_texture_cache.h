@@ -11,7 +11,6 @@
 
 #include <cstdlib>
 #include <chrono>
-#include <deque>
 #include <memory>
 #include <optional>
 #include <span>
@@ -153,9 +152,12 @@ public:
     [[nodiscard]] std::optional<VideoCore::GameDlssProbe> ProbeGameDlssOutput(ImageView& input,
                                                                               ImageView& output);
 
-    void CopyImage(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
+    /// Discard the destination only when the copies overwrite the subresources they touch.
+    void CopyImage(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies,
+                   bool discard_destination = false);
 
     void CopyImageMSAA(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
+    bool PreserveDepthClear(Image& dst, const Image& src);
 
     bool ShouldReinterpret(Image& dst, Image& src);
 
@@ -170,6 +172,14 @@ public:
     bool CanUploadMSAA() const noexcept {
         return true;
     }
+
+    Tegra::Texture::MsaaMode DepthSampleMode(const Tegra::Engines::Maxwell3D::Regs& regs) const;
+
+    bool CopyPackedDepthStencil(VkImage image, PixelFormat format, VkFormat host_format,
+                                std::span<const VkBuffer> packed_buffers,
+                                std::span<const size_t> offsets,
+                                std::span<const VideoCommon::BufferImageCopy> copies,
+                                bool upload, bool initialized, bool host_download = false);
 
     void AccelerateImageUpload(Image&, const StagingBufferRef&,
                                std::span<const VideoCommon::SwizzleParameters>,
@@ -293,29 +303,29 @@ public:
     void TranscodeAstcToBcnFused(Image& image, const StagingBufferRef& map,
                                  std::span<const VideoCommon::SwizzleParameters> swizzles);
 
-    /// Temporary decode images, reusable once the GPU is past `tick`.
-    struct PendingTranscode {
-        u64 tick;
+    /// Temporary RGBA8 decode images reused immediately across transcodes of the same shape
+    /// within the same command buffer (synchronized by COMPUTE -> COMPUTE barriers).
+    struct TranscodeScratch {
+        u64 tick{};
         vk::Image image;
         std::vector<vk::ImageView> views;
         /// Per level and layer (level * layers + layer), for layer-chunked decodes.
         std::vector<vk::ImageView> layer_views;
-        u32 width;
-        u32 height;
-        u32 levels;
-        u32 layers;
-        u32 unused_frames;
+        u32 width{};
+        u32 height{};
+        u32 levels{};
+        u32 layers{};
+        u32 unused_frames{};
+        bool initialized{};
     };
-    std::deque<PendingTranscode> pending_transcodes;
-    /// Decode images the GPU is done with, for the next texture of the same shape.
-    std::vector<PendingTranscode> free_transcodes;
+    std::vector<TranscodeScratch> transcode_scratch;
     /// RGBA8 bytes of a decode image.
-    static u64 TranscodeDecodeBytes(const PendingTranscode& t);
-    /// Moves finished decode images to free_transcodes (within its limit) or destroys them.
-    void RecycleTranscodes();
+    static u64 TranscodeDecodeBytes(const TranscodeScratch& t);
 
     std::optional<BlockLinearUnswizzle3DPass> bl3d_unswizzle_pass;
     std::optional<PlainUnswizzlePass> plain_unswizzle_pass;
+    std::optional<DepthStencilPackPass> depth_stencil_pack_pass;
+    bool depth_stencil_pack_rejected{};
     VkBuffer DispatchPlainUnswizzle(const VideoCommon::PlainUnswizzleParameters& parameters,
                                    const StagingBufferRef& source);
     const Settings::ResolutionScalingInfo& resolution;
@@ -497,7 +507,8 @@ public:
                         std::span<const VideoCommon::BufferImageCopy> copies);
 
     void DownloadMemory(std::span<VkBuffer> buffers, std::span<size_t> offsets,
-                        std::span<const VideoCommon::BufferImageCopy> copies);
+                        std::span<const VideoCommon::BufferImageCopy> copies,
+                        bool host_download = false);
 
     void DownloadMemory(const StagingBufferRef& map,
                         std::span<const VideoCommon::BufferImageCopy> copies);
@@ -573,9 +584,13 @@ public:
 
     bool IsRescaled() const noexcept;
 
-    bool ScaleUp(bool ignore = false);
+    bool ScaleUp(bool ignore = false, bool discard_contents = false);
 
     bool ScaleDown(bool ignore = false);
+
+    void RecordDepthClear(VkExtent2D extent, VkClearDepthStencilValue value) {
+        last_depth_clear = {modification_tick, extent, value};
+    }
 
     u64 allocation_tick;
 
@@ -583,6 +598,13 @@ public:
     friend class TextureCacheRuntime;
 
 private:
+    struct DepthClear {
+        u64 tick{};
+        VkExtent2D extent{};
+        VkClearDepthStencilValue value{};
+    };
+    DepthClear last_depth_clear;
+
     bool BlitScaleHelper(bool scale_up);
 
     bool NeedsScaleHelper() const;

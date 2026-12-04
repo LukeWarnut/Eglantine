@@ -7,6 +7,7 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
@@ -22,6 +23,7 @@
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_process.h"
 #include "dynarmic/interface/A64/config.h"
+#include "dynarmic/interface/jit_creation.h"
 #include "dynarmic/interface/jit_stats.h"
 #include "video_core/nx2_spikes.h"
 
@@ -261,7 +263,7 @@ void DynarmicCallbacks64::ReturnException(u64 pc, Dynarmic::HaltReason hr) {
     m_parent.m_jit->HaltExecution(hr);
 }
 
-void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_space_bits) {
+bool ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_space_bits) {
     Dynarmic::A64::UserConfig config;
 
     // Callbacks
@@ -339,7 +341,18 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
 #if defined(ARCHITECTURE_arm64) || defined(__sun__) || defined(__NetBSD__) || defined(__DragonFly__) || defined(__OpenBSD__)
     config.code_cache_size = std::uint32_t(128_MiB);
 #else
-    config.code_cache_size = std::uint32_t(512_MiB);
+    config.code_cache_size = [] {
+        constexpr u64 default_mb = 128;
+        if (const char* env = std::getenv("EDEN_JIT_CODE_CACHE_MB"); env && *env != '\0') {
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(env, &end, 10);
+            if (end != env && *end == '\0') {
+                return static_cast<std::uint32_t>(
+                    std::clamp<u64>(parsed, 32, 512) * 1024ULL * 1024ULL);
+            }
+        }
+        return static_cast<std::uint32_t>(default_mb * 1024ULL * 1024ULL);
+    }();
 #endif
 
     // Allow memory fault handling to work
@@ -452,7 +465,7 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         config.fastmem_pointer = std::nullopt;
         config.fastmem_exclusive_access = false;
     }
-    m_jit.emplace(config);
+    return Dynarmic::TryCreateJit(config, m_jit);
 }
 
 HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
@@ -501,7 +514,10 @@ ArmDynarmic64::ArmDynarmic64(System& system, bool uses_wall_clock, Kernel::KProc
 {
     auto& page_table = process->GetPageTable().GetBasePageTable();
     auto& page_table_impl = page_table.GetImpl();
-    MakeJit(&page_table_impl, page_table.GetAddressSpaceWidth());
+    if (!MakeJit(&page_table_impl, page_table.GetAddressSpaceWidth())) {
+        LOG_ERROR(Core_ARM, "Could not initialize A64 CPU core {}", m_core_index);
+        return;
+    }
     static std::once_flag polled;
     std::call_once(polled, [] {
         using VideoCommon::Nx2Spikes::Event;

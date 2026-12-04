@@ -23,10 +23,12 @@ public:
                       bool from_back, KMemoryManager::Pool pool, KProcessAddress code_address,
                       size_t code_size, KSystemResource* system_resource,
                       KResourceLimit* resource_limit, Core::Memory::Memory& memory,
-                      KProcessAddress aslr_space_start, size_t alias_region_padding = 0) {
+                      KProcessAddress aslr_space_start, size_t alias_region_padding = 0,
+                      u64 program_id = 0) {
         R_RETURN(m_page_table.InitializeForProcess(
             as_type, enable_aslr, enable_das_merge, from_back, pool, code_address, code_size,
-            system_resource, resource_limit, memory, aslr_space_start, alias_region_padding));
+            system_resource, resource_limit, memory, aslr_space_start, alias_region_padding,
+            program_id));
     }
 
     void Finalize() {

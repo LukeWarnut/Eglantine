@@ -322,7 +322,7 @@ Result KProcess::Initialize(KernelCore& kernel, const Svc::CreateProcessParamete
         R_TRY(m_page_table.Initialize(as_type, enable_aslr, enable_das_merge, !enable_aslr, pool,
                                       params.code_address, params.code_num_pages * PageSize,
                                       m_system_resource, res_limit, m_memory, 0,
-                                      m_alias_region_padding));
+                                      m_alias_region_padding, params.program_id));
     }
     ON_RESULT_FAILURE_2 {
         m_page_table.Finalize();
@@ -425,7 +425,8 @@ Result KProcess::Initialize(KernelCore& kernel, const Svc::CreateProcessParamete
             False(params.flags & Svc::CreateProcessFlag::DisableDeviceAddressSpaceMerge);
         R_TRY(m_page_table.Initialize(as_type, enable_aslr, enable_das_merge, !enable_aslr, pool,
                                       params.code_address, code_size, m_system_resource, res_limit,
-                                      m_memory, aslr_space_start, m_alias_region_padding));
+                                      m_memory, aslr_space_start, m_alias_region_padding,
+                                      params.program_id));
     }
     ON_RESULT_FAILURE_2 {
         m_page_table.Finalize();
@@ -1291,7 +1292,7 @@ Result KProcess::LoadFromMetadata(KernelCore& kernel, const FileSys::ProgramMeta
     }
 
     // Set up emulation context.
-    this->InitializeInterfaces(kernel);
+    R_TRY(this->InitializeInterfaces(kernel));
 
     // We succeeded.
     R_SUCCEED();
@@ -1331,29 +1332,37 @@ void KProcess::LoadModule(KernelCore& kernel, CodeSet code_set, KProcessAddress 
 #endif
 }
 
-void KProcess::InitializeInterfaces(KernelCore& kernel) {
-    m_exclusive_monitor =
+Result KProcess::InitializeInterfaces(KernelCore& kernel) {
+    auto exclusive_monitor =
         Core::MakeExclusiveMonitor(this->GetMemory(), Core::Hardware::NUM_CPU_CORES);
+    decltype(m_arm_interfaces) interfaces{};
 
 #ifdef HAS_NCE
     if (this->IsApplication() && Settings::IsNceEnabled()) {
         for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; i++)
-            m_arm_interfaces[i] = std::make_unique<Core::ArmNce>(kernel.System(), true, i);
+            interfaces[i] = std::make_unique<Core::ArmNce>(kernel.System(), true, i);
     } else
 #endif
         if (this->Is64Bit()) {
         for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; i++) {
-            m_arm_interfaces[i] = std::make_unique<Core::ArmDynarmic64>(
+            auto interface = std::make_unique<Core::ArmDynarmic64>(
                 kernel.System(), kernel.IsMulticore(), this,
-                static_cast<Core::DynarmicExclusiveMonitor&>(*m_exclusive_monitor), i);
+                static_cast<Core::DynarmicExclusiveMonitor&>(*exclusive_monitor), i);
+            R_UNLESS(interface->IsInitialized(), ResultOutOfResource);
+            interfaces[i] = std::move(interface);
         }
     } else {
         for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; i++) {
-            m_arm_interfaces[i] = std::make_unique<Core::ArmDynarmic32>(
+            auto interface = std::make_unique<Core::ArmDynarmic32>(
                 kernel.System(), kernel.IsMulticore(), this,
-                static_cast<Core::DynarmicExclusiveMonitor&>(*m_exclusive_monitor), i);
+                static_cast<Core::DynarmicExclusiveMonitor&>(*exclusive_monitor), i);
+            R_UNLESS(interface->IsInitialized(), ResultOutOfResource);
+            interfaces[i] = std::move(interface);
         }
     }
+    m_exclusive_monitor = std::move(exclusive_monitor);
+    m_arm_interfaces = std::move(interfaces);
+    R_SUCCEED();
 }
 
 bool KProcess::InsertWatchpoint(KernelCore& kernel, KProcessAddress addr, u64 size, DebugWatchpointType type) {

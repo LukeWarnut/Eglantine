@@ -2247,6 +2247,12 @@ public:
                 return (GPUVAddr{limit_addr_high} << 32) | GPUVAddr{limit_addr_low};
             }
 
+            u64 SizeInBytes() const {
+                const GPUVAddr start = StartAddress();
+                const GPUVAddr last = EndAddress();
+                return last >= start ? last - start + 1 : 0;
+            }
+
             /// Adjust the index buffer offset so it points to the first desired index.
             GPUVAddr IndexStart() const {
                 return StartAddress() + size_t{first} * size_t{FormatSizeInBytes()};
@@ -3085,6 +3091,8 @@ public:
             Maxwell3D::Regs::VertexBuffer vertex_buffer;
             Maxwell3D::Regs::IndexBuffer index_buffer;
             u32 base_instance{};
+            u32 array_instance{};
+            bool use_array_instance_id{};
             u32 instance_count{};
             /// Deferred instances already drawn by flushes in the middle of the current loop.
             u32 drawn_instances{};
@@ -3212,27 +3220,27 @@ public:
     std::array<u32, 0xc00>& GetNativeDataRam() { return native_data_ram; }
     std::span<u32> GetNativeMacroPositions() { return native_macro_context ? std::span<u32>{native_macro_context->positions} : std::span<u32>{macro_positions}; }
 
-    /// Root tables: eight 256-byte tables written inline (method 0x504 selects a table, bits 0-2,
-    /// and a byte offset, bits 8-15; each 0x508 writes the next word) that shaders read as constant
-    /// banks 24-31. Ampere lowering maps table 0 (bank 24) to bank 17 and tables 1-7 (banks
-    /// 25-31) to banks 10-16.
     struct RootTables {
         static constexpr u32 SelectMethod = 0x504 / 4;
         static constexpr u32 LoadMethod = 0x508 / 4;
-        static constexpr u32 TableForBank(u32 cbuf_index) noexcept {
-            if (cbuf_index == 17) {
-                return 0U;
-            }
-            if (cbuf_index >= 10 && cbuf_index <= 16) {
-                return cbuf_index - 9U;
-            }
-            return ~0U;
+        /// The Ampere frontend packs root tables 0-7 (banks 24-31) into bank 17, table N at
+        /// byte N * 256.
+        static constexpr u32 PackedBank = 17;
+        static constexpr u32 TableBytes = 256;
+        static constexpr u32 PackedBytes = 8 * TableBytes;
+        /// Whether an unbound constant bank reads the root tables.
+        [[nodiscard]] bool Backs(u32 cbuf_index) const noexcept {
+            return loaded && cbuf_index == PackedBank;
+        }
+        /// Word at a byte offset of the packed bank, zero past its end.
+        [[nodiscard]] u32 PackedWord(u32 byte_offset) const noexcept {
+            const u32 table = byte_offset / TableBytes;
+            return table < tables.size() ? tables[table][(byte_offset % TableBytes) / 4] : 0;
         }
         std::array<std::array<u32, 64>, 8> tables{};
         u32 selected{};
         u32 offset{};
         bool loaded{};
-        u32 loaded_mask{}; ///< Tables written so far.
     } root_tables;
 
     /// Write the value to the register identified by method.
@@ -3245,8 +3253,9 @@ public:
 
     /// GpuSplit's back (fast_maxwell3d): CallMethod for each of up to 64 single writes to the
     /// constant buffer data registers, uploaded in one memory write within a device page.
-    void CallConstBufferWords(Core::System& system, const u32* methods, const u32* arguments,
-                              u32 count);
+    static constexpr u32 MaxConstBufferBatch = 64;
+    /// Replay validated split-ring method words for a constant-buffer upload.
+    void ReplayConstBufferWords(Core::System& system, std::span<const u64> entries);
 
     /// GpuSplit's back (fast_maxwell3d): processes a contiguous run of non-executable state
     /// register writes from the SPSC ring in one loop.

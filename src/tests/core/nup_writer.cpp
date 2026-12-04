@@ -6,6 +6,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -13,16 +14,23 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include <fmt/format.h>
 #include <openssl/evp.h>
 
+#include "common/scope_exit.h"
+#include "core/core.h"
 #include "core/file_sys/nup_container.h"
 #include "core/file_sys/nup_writer.h"
 #include "core/file_sys/control_metadata.h"
+#include "core/file_sys/nca_metadata.h"
+#include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs.h"
+#include "core/file_sys/romfs_factory.h"
+#include "core/file_sys/system_archive/system_archive.h"
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/file_sys/vfs/vfs_vector.h"
 #include "core/loader/nup.h"
@@ -483,10 +491,14 @@ TEST_CASE("NUP rejects overwrite and a dump without NPDM", "[nup]") {
     Put(root / "exefs/main", "main");
     Put(root / "romfs/a", "rom");
     const auto archive = t.path / "out.nup";
+    const auto part = t.path / "out.nup.part";
     Put(archive, "existing");
+    Put(part, "existing partial");
     REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::IoError);
     REQUIRE(ReadAll(archive) == "existing");
+    REQUIRE(ReadAll(part) == "existing partial");
     fs::remove(archive);
+    fs::remove(part);
     REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::InvalidSource);
     REQUIRE_FALSE(fs::exists(archive.string() + ".part"));
 }
@@ -730,6 +742,27 @@ TEST_CASE("NUP extract removes output it created when it fails", "[nup]") {
     REQUIRE(fs::is_empty(preexisting));
 }
 
+TEST_CASE("NUP extract cleans up after a progress callback fails", "[nup]") {
+    TempDir t;
+    const auto root = t.path / "Game";
+    MakeDump(root);
+    const auto archive = t.path / "Game.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::Success);
+
+    const auto out = t.path / "Output";
+    std::string error;
+    const auto progress = [](const FileSys::Nup::PackProgress& state) {
+        if (state.files_done != 0) {
+            throw std::runtime_error{"progress failed"};
+        }
+    };
+    CHECK(FileSys::Nup::ExtractNup(archive, out, progress, nullptr, &error) ==
+          FileSys::Nup::ExtractResult::IoError);
+    CHECK(error == "progress failed");
+    CHECK_FALSE(fs::exists(out));
+    CHECK(FileSys::Nup::ExtractNup(archive, out) == FileSys::Nup::ExtractResult::Success);
+}
+
 TEST_CASE("NUP edit propagates display version to the newest update", "[nup]") {
     TempDir t;
     const auto root = t.path / "Game";
@@ -794,6 +827,57 @@ TEST_CASE("NUP loader exposes title and publisher through control data", "[nup]"
             FileSys::Nup::EditResult::Success);
     INFO(error);
     check("Edited", "Edited Inc");
+}
+
+TEST_CASE("NUP loader reads base metadata when the program boots from the update", "[nup]") {
+    TempDir t;
+    const auto root = t.path / "Game";
+    // The base package carries application metadata but no executable, so the program boots
+    // from the update while the library still reads the base metadata.
+    Put(root / "base/romfs/shared.bin", "base data");
+    Put(root / "updates/65536/exefs/main", "update main");
+    Put(root / "updates/65536/exefs/main.npdm", Npdm(TitleId));
+    Put(root / "updates/65536/romfs/shared.bin", "update data");
+    const auto archive = t.path / "Game.nup";
+    FileSys::Nup::PackOptions options;
+    options.metadata.title_name = "Before";
+    options.metadata.publisher = "Before Inc";
+    options.metadata.display_version = "2.0.1a";
+    options.metadata.icon = {0xFF, 0xD8, 0xFF, 0xD9};
+    REQUIRE(FileSys::Nup::PackDump(root, archive, options) == FileSys::Nup::PackResult::Success);
+    {
+        FileSys::RealVfsFilesystem real;
+        NupContainer nup{real.OpenFile(archive.string(), FileSys::OpenMode::Read)};
+        REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+        const auto base = nup.FindBasePackage();
+        REQUIRE(base);
+        REQUIRE(nup.GetExeFSDir(*base) == nullptr);
+        REQUIRE(nup.GetPackages()[*base].title_name == "Before");
+    }
+
+    FileSys::Nup::MetadataEdit edit;
+    edit.title_name = "After";
+    edit.publisher = "After Inc";
+    edit.icon = std::vector<u8>{0x89, 0x50, 0x4E, 0x47};
+    std::string error;
+    REQUIRE(FileSys::Nup::EditNupMetadata(archive, edit, &error) ==
+            FileSys::Nup::EditResult::Success);
+    INFO(error);
+
+    FileSys::RealVfsFilesystem real;
+    Loader::AppLoader_NUP loader{real.OpenFile(archive.string(), FileSys::OpenMode::Read)};
+    std::string title, version;
+    REQUIRE(loader.ReadTitle(title) == Loader::ResultStatus::Success);
+    REQUIRE(title == "After");
+    REQUIRE(loader.ReadDisplayVersion(version) == Loader::ResultStatus::Success);
+    REQUIRE(version == "2.0.1a");
+    FileSys::NACP control;
+    REQUIRE(loader.ReadControlData(control) == Loader::ResultStatus::Success);
+    REQUIRE(control.GetApplicationName() == "After");
+    REQUIRE(control.GetDeveloperName() == "After Inc");
+    std::vector<u8> icon;
+    REQUIRE(loader.ReadIcon(icon) == Loader::ResultStatus::Success);
+    REQUIRE(icon == std::vector<u8>{0x89, 0x50, 0x4E, 0x47});
 }
 
 TEST_CASE("NUP edit applies name/icon/version to a metadata-less dump", "[nup]") {
@@ -1053,6 +1137,121 @@ TEST_CASE("NUP keeps every program of a multi-program application", "[nup]") {
             SourceTree(other / "romfs"));
     REQUIRE(SourceTree(out / "programs" / fmt::format("{:016X}", Index0) / "updates/131072") ==
             SourceTree(other / "updates/131072"));
+}
+
+TEST_CASE("NUP packs a dump with program/<index> folders", "[nup]") {
+    // A Switch 2 Edition update dump: program 0 is the Switch 1 game, program 1 the edition,
+    // and the add-on carries its own base and update.
+    constexpr u64 Switch1 = 0x0100ABCD00010000ULL;
+    constexpr u64 Edition = 0x0400ABCD00010001ULL;
+    constexpr u64 Addon = 0x0100ABCD00011001ULL;
+    TempDir t;
+    const auto root = t.path / "Game";
+    const auto update = root / "updates/327680/program";
+    Put(update / "0/exefs/main", "switch 1 main");
+    Put(update / "0/exefs/main.npdm", Npdm(Switch1));
+    Put(update / "0/romfs/data.bin", "switch 1 data");
+    Put(update / "1/exefs/main", "edition main");
+    Put(update / "1/exefs/main.npdm", Npdm(Edition));
+    Put(update / "1/romfs/System/RegionLangMask.txt", "mask");
+    const auto addon = root / "dlc" / fmt::format("{:016X}", Addon) / "0";
+    Put(addon / "base/program/0/romfs/pack.bin", "addon v0");
+    Put(addon / "updates/131072/program/0/romfs/pack.bin", "addon v2");
+
+    REQUIRE(FileSys::Nup::IsLooseDump(root));
+    REQUIRE(FileSys::Nup::DumpRootFromMain(update / "1/exefs/main") == root);
+    REQUIRE(FileSys::Nup::DumpRootFromMain(update / "0/exefs") == root);
+
+    const auto archive = t.path / "Game.nup";
+    std::string error;
+    REQUIRE(FileSys::Nup::PackDump(root, archive, {}, {}, nullptr, &error) ==
+            FileSys::Nup::PackResult::Success);
+    INFO(error);
+
+    FileSys::RealVfsFilesystem real;
+    NupContainer nup{real.OpenFile(archive.string(), FileSys::OpenMode::Read)};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(nup.GetProgramIds() == std::vector<u64>{Switch1, Edition});
+    REQUIRE(nup.FindLaunchProgram() == Edition);
+    for (const auto& package : nup.GetPackages()) {
+        if (package.kind == NupContainer::PackageKind::Update) {
+            REQUIRE(package.standalone_update);
+            REQUIRE(package.version == 327680);
+            REQUIRE(package.launch_program == (package.title_id == Edition));
+        }
+    }
+    REQUIRE(Read(nup.GetProgramRomFSDir(Edition)->GetSubdirectory("System")->GetFile(
+                "RegionLangMask.txt")) == "mask");
+    REQUIRE(Read(nup.GetProgramRomFSDir(Switch1)->GetFile("data.bin")) == "switch 1 data");
+
+    // Only the newest add-on tree is packed, with its version.
+    const auto addons = nup.GetAddonPackages(Switch1);
+    REQUIRE(addons.size() == 1);
+    REQUIRE(addons[0].title_id == Addon);
+    REQUIRE(addons[0].version == 131072);
+    const auto addon_romfs = nup.GetAddonRomFS(Switch1);
+    REQUIRE(addon_romfs.size() == 1);
+    REQUIRE(Read(FileSys::ExtractRomFS(addon_romfs[0].second)->GetFile("pack.bin")) ==
+            "addon v2");
+}
+
+TEST_CASE("NUP serves legacy edition DLC under the native data ID", "[nup]") {
+    constexpr u64 Edition = 0x040015100B514001ULL;
+    constexpr u64 LegacyBase = 0x010015100B514000ULL;
+    constexpr u64 NativeBase = 0x040015100B514000ULL;
+    constexpr u64 LegacyAddon = LegacyBase + 0x1001;
+    constexpr u64 NativeAddon = NativeBase + 0x1001;
+    TempDir temp;
+    const auto root = temp.path / "Wonder";
+    const auto update = root / "updates/327680/program/1";
+    Put(update / "exefs/main", "edition main");
+    Put(update / "exefs/main.npdm", Npdm(Edition));
+    Put(update / "romfs/data.bin", "edition data");
+    Put(root / "dlc/010015100B515001/0/updates/131072/program/0/romfs/addon.bin",
+        "legacy add-on");
+
+    bool has_native_addon = false;
+    SECTION("Legacy package only") {}
+    SECTION("Both platform packages are present") {
+        has_native_addon = true;
+        Put(root / "dlc/040015100B515001/0/romfs/addon.bin", "native add-on");
+    }
+
+    const auto archive = temp.path / "Wonder.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, archive, {}, {}, nullptr, nullptr) ==
+            FileSys::Nup::PackResult::Success);
+    FileSys::RealVfsFilesystem vfs;
+    const auto file = vfs.OpenFile(archive.string(), FileSys::OpenMode::Read);
+    Loader::AppLoader_NUP loader{file};
+    std::vector<std::pair<u64, u32>> content;
+    REQUIRE(loader.ReadAddOnContent(content) == Loader::ResultStatus::Success);
+    REQUIRE(content.size() == 1);
+    CHECK(content[0].first == (has_native_addon ? NativeAddon : LegacyAddon));
+    CHECK(content[0].second == (has_native_addon ? 0U : 131072U));
+
+    NupContainer nup{file};
+    FileSys::SetLooseAOC(nup.GetAddonRomFS(NativeBase, LegacyBase), Edition);
+    SCOPE_EXIT { FileSys::SetLooseAOC({}); };
+    const auto registered = FileSys::GetLooseAOCTitleIDs();
+    CHECK(std::ranges::count(registered, NativeAddon) == 1);
+    CHECK(std::ranges::count(registered, LegacyAddon) == 1);
+
+    Core::System system;
+    FileSys::ContentProviderUnion provider;
+    const FileSys::RomFSFactory factory{loader, provider, system.GetFileSystemController()};
+    const auto read_addon = [&](u64 id) {
+        const auto romfs =
+            factory.Open(id, FileSys::StorageId::None, FileSys::ContentRecordType::Data);
+        REQUIRE(romfs);
+        const auto tree = FileSys::ExtractRomFS(romfs);
+        REQUIRE(tree);
+        return Read(tree->GetFile("addon.bin"));
+    };
+    CHECK(read_addon(LegacyAddon) == "legacy add-on");
+    CHECK(read_addon(NativeAddon) == (has_native_addon ? "native add-on" : "legacy add-on"));
+    CHECK_FALSE(factory.Open(NativeAddon + 1, FileSys::StorageId::None,
+                             FileSys::ContentRecordType::Data));
+    CHECK_FALSE(FileSys::SystemArchive::SynthesizeSystemArchive(NativeAddon + 1));
 }
 
 TEST_CASE("NUP single-program containers apply every update as in v1.0", "[nup]") {

@@ -58,6 +58,16 @@ target_include_directories(yuzu-cmd PRIVATE ${RESOURCES_DIR})
 
 target_link_libraries(yuzu-cmd PRIVATE SDL3::SDL3)
 
+if(ENABLE_QT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(yuzu-cmd PRIVATE
+        ../yuzu/render/performance_overlay.cpp ../yuzu/render/performance_overlay.h
+        ../yuzu/render/perf_overlay_layout.h
+        ../yuzu/render/perf_sampler.cpp ../yuzu/render/perf_sampler.h)
+    target_link_libraries(yuzu-cmd PRIVATE Qt6::Widgets)
+    target_compile_definitions(yuzu-cmd PRIVATE EGLANTINE_BENCHMARK_OVERLAY)
+    set_target_properties(yuzu-cmd PROPERTIES AUTOMOC ON)
+endif()
+
 if(UNIX AND NOT APPLE)
     install(TARGETS yuzu-cmd)
 endif()
@@ -87,4 +97,8 @@ if (NOT MSVC)
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-variable>
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-parameter>
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-missing-field-initializers>)
+endif()
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+    target_compile_options(yuzu-cmd PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
 endif()

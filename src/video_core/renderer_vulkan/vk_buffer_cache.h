@@ -19,6 +19,7 @@
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_host_import.h"
+#include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_multi_range_buffer.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
@@ -100,8 +101,7 @@ private:
     bool sparse_compatible{};
 };
 
-class QuadArrayIndexBuffer;
-class QuadStripIndexBuffer;
+class QuadIndexBuffer;
 
 class BufferCacheRuntime {
     friend Buffer;
@@ -125,7 +125,9 @@ public:
         return (vertex_repack_mask & (1U << binding)) != 0;
     }
 
-    u64 CurrentTick();
+    [[nodiscard]] u64 CurrentTick() const noexcept {
+        return master_semaphore.CurrentTick();
+    }
 
     bool IsFree(u64 tick);
 
@@ -166,10 +168,11 @@ public:
 
     void ClearBuffer(VkBuffer dest_buffer, u32 offset, size_t size, u32 value);
 
-    void BindIndexBuffer(PrimitiveTopology topology, IndexFormat index_format, u32 num_indices,
-                         u32 base_vertex, VkBuffer buffer, u32 offset, u32 size);
+    void BindIndexBuffer(PrimitiveTopology topology, IndexFormat index_format, u32 first_index,
+                         u32 num_indices, VkBuffer buffer, u32 offset, u32 size, bool provoke_last);
 
-    void BindQuadIndexBuffer(PrimitiveTopology topology, u32 first, u32 count);
+    void BindQuadIndexBuffer(PrimitiveTopology topology, u32 first, u32 count, bool provoke_last);
+    void BindGeneratedIndexBuffer(const StagingBufferRef& indices);
 
     void BindVertexBuffer(u32 index, VkBuffer buffer, u32 offset, u32 size, u32 stride);
 
@@ -185,6 +188,7 @@ public:
         VkBuffer buffer;
         VkDeviceAddress device_address; // base of `buffer`, 0 without buffer device address
         u32 offset;
+        const u8* mapped{};
     };
 
     std::span<u8> BindMappedUniformBuffer([[maybe_unused]] size_t stage,
@@ -195,6 +199,7 @@ public:
             .buffer = ref.buffer,
             .device_address = ref.device_address,
             .offset = static_cast<u32>(ref.offset),
+            .mapped = ref.mapped_span.data(),
         };
         RebindStreamUniform(last_stream_uniform, size);
         return ref.mapped_span;
@@ -230,6 +235,7 @@ public:
             return false;
         }
         guest_descriptor_queue.AddBuffer(ref.buffer, ref.address, ref.offset, size);
+        guest_descriptor_queue.TraceMappedBuffer({host_ptr, size});
         return true;
     }
 
@@ -244,6 +250,7 @@ public:
     /// it and the GPU has not even started on it.
     void RebindStreamUniform(const StreamUniformRef& ref, u32 size) {
         guest_descriptor_queue.AddBuffer(ref.buffer, ref.device_address, ref.offset, size);
+        if (ref.mapped) guest_descriptor_queue.TraceMappedBuffer({ref.mapped, size});
     }
 
     [[nodiscard]] VkDeviceSize SparseAlignmentFor(bool sparse_compatible) const noexcept {
@@ -339,12 +346,13 @@ private:
     const Device& device;
     MemoryAllocator& memory_allocator;
     Scheduler& scheduler;
+    const MasterSemaphore& master_semaphore;
     StagingBufferPool& staging_pool;
     HostImporter host_importer;
     GuestDescriptorQueue& guest_descriptor_queue;
 
-    std::shared_ptr<QuadArrayIndexBuffer> quad_array_index_buffer;
-    std::shared_ptr<QuadStripIndexBuffer> quad_strip_index_buffer;
+    std::array<std::shared_ptr<QuadIndexBuffer>, 2> quad_array_index_buffers;
+    std::array<std::shared_ptr<QuadIndexBuffer>, 2> quad_strip_index_buffers;
 
     vk::Buffer null_buffer;
 

@@ -35,6 +35,7 @@
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
+#include "video_core/vertex_input_cache.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -187,7 +188,8 @@ private:
     static constexpr VkDeviceSize DEFAULT_BUFFER_SIZE = 4 * sizeof(float);
 
     template <typename Func>
-    void PrepareDraw(bool is_indexed, Func&&);
+    void PrepareDraw(bool is_indexed, Func&&, bool use_generated_indices = false);
+    void DrawIndirectWithGeneratedIndices();
     bool TryNx2IndirectReset();
     /// Nx2Perf MacroReadWriterSet: records that draws binding the current programs write no
     /// guest memory, when the pipeline proves it. Holds buffer_cache.mutex.
@@ -212,6 +214,8 @@ private:
     /// Frame dump: starts a pass when the framebuffer changed (EDEN_NX2_FRAME_DUMP).
     void FrameDumpPass(const Framebuffer* framebuffer);
     /// Records the uniform and storage buffers of the current draw or dispatch for the frame dump.
+    void TraceNormalTarget(std::string_view outcome, const GraphicsPipeline* pipeline = nullptr);
+    void TraceTerrainDraw(const GraphicsPipeline& pipeline);
     bool FrameDumpBuffers(bool compute, std::span<const u64> shader_hashes);
     /// Records the arguments and the index and vertex buffers of the current draw.
     bool FrameDumpDrawInputs(bool is_indexed, std::span<const u64> shader_hashes);
@@ -260,6 +264,18 @@ private:
     void UpdateColorWriteEnable(Tegra::Engines::Maxwell3D::Regs& regs);
 
     void UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs);
+
+    /// A dynamic vertex input state: what vkCmdSetVertexInputEXT is given.
+    struct VertexInputState {
+        boost::container::static_vector<VkVertexInputBindingDescription2EXT, 32> bindings;
+        boost::container::static_vector<VkVertexInputAttributeDescription2EXT, 32> attributes;
+    };
+    /// Builds the state from the attribute formats, vertex streams and repacked bindings (the
+    /// registers VideoCommon::VertexInputKey holds).
+    void BuildVertexInput(const Tegra::Engines::Maxwell3D::Regs& regs, u32 max_attributes,
+                          u32 max_bindings, VertexInputState& state);
+    /// Dynamic vertex input states built before, by the registers they were built from.
+    VideoCommon::VertexInputCache<VertexInputState> vertex_input_cache;
 
     Tegra::GPU& gpu;
     Tegra::MaxwellDeviceMemoryManager& device_memory;

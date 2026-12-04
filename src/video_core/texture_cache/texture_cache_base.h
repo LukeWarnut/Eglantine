@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <type_traits>
 // TODO: find out which don't require stable iters
 #include <unordered_map>
@@ -59,6 +60,8 @@ struct ChannelState;
 
 namespace VideoCommon {
 
+enum class DepthFeedback { None, Capture, Reuse };
+
 /// Set around a 2D blit to read its source as this format instead of the surface's (for formats the
 /// 2D engine has no surface format for, e.g. E5B9G9R9 by the NX2 upscale stand-in). GPU thread only.
 inline thread_local std::optional<VideoCore::Surface::PixelFormat> g_blit_source_format;
@@ -68,10 +71,43 @@ using Tegra::Texture::TSCEntry;
 using VideoCore::Surface::PixelFormat;
 using namespace Common::Literals;
 
+// Smaller snapshots do not warrant the extra bookkeeping on the draw path.
+inline constexpr u32 MinFeedbackRegionWidth = 4096;
+
 struct ImageViewInOut {
     u32 index{};
     bool blacklist{};
     ImageViewId id{};
+};
+
+struct SampledBindingInput {
+    GPUVAddr address;
+    GPUVAddr buffer_address;
+    u32 value;
+    u8 stage;
+    u8 slot;
+};
+
+struct SampledBindingMemo {
+    struct Entry {
+        const u8* handle;
+        const u8* texture;
+        const u8* sampler;
+        TICEntry tic;
+        TSCEntry tsc;
+        SampledBindingInput input;
+        ImageViewInOut view;
+        SamplerId sampler_id;
+    };
+
+    std::vector<Entry> entries;
+    size_t channel{};
+    size_t memory_id{};
+    GPUVAddr syncpoint_shim{};
+    u64 map_serial{};
+    u64 image_generation{};
+    u64 sampler_generation{};
+    bool linked_sampler{};
 };
 
 struct AsyncDecodeContext {
@@ -241,6 +277,7 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     struct PendingUnswizzle {
         ImageId image_id;
         VideoCommon::ImageInfo info;
+        Tegra::MemoryManager* memory;
         size_t current_offset = 0;
         size_t total_size = 0;
         AsyncBuffer staging_buffer;
@@ -301,10 +338,28 @@ public:
     void MarkModification(ImageId id) noexcept;
 
     /// Fill image_view_ids with the graphics/compute images in indices
-    void FillImageViews(std::span<ImageViewInOut> views, bool compute, bool blacklist = true);
+    void FillImageViews(std::span<ImageViewInOut> views, bool compute, bool blacklist = true,
+                        bool replace_feedback = true);
+    bool ReuseSampledBindings(const SampledBindingMemo& memo, bool linked_sampler,
+                              std::span<ImageViewInOut> views, std::span<SamplerId> samplers,
+                              bool verify);
+    void RememberSampledBindings(SampledBindingMemo& memo, bool linked_sampler,
+                                 std::span<const SampledBindingInput> inputs,
+                                 std::span<const ImageViewInOut> views,
+                                 std::span<const SamplerId> samplers);
+    void FinishReusedSampledBindings(std::span<ImageViewInOut> views);
 
-    /// Points sampled views of the draw's own colour targets at copies taken before the draw.
-    void ReplaceColorFeedbackViews(std::span<ImageViewInOut> views);
+    /// Points sampled attachment views at copies. Depth feedback can share a copy across draws.
+    void ReplaceAttachmentFeedbackViews(std::span<ImageViewInOut> views,
+                                        DepthFeedback depth_feedback = DepthFeedback::None);
+
+    void EndDepthFeedback() noexcept {
+        depth_feedback_source = {};
+    }
+
+    void SetFeedbackDrawRegion(std::optional<Region2D> region) {
+        feedback_draw_region = region;
+    }
 
     /// Handle feedback loops during draws.
     void CheckFeedbackLoop(std::span<const ImageViewInOut> views);
@@ -354,8 +409,12 @@ public:
         return render_targets;
     }
 
+    [[nodiscard]] Image* GetDepthImage() noexcept {
+        return rt_depth_image_id ? &slot_images[rt_depth_image_id] : nullptr;
+    }
+
     /// Mark images in a range as modified from the CPU
-    void WriteMemory(DAddr cpu_addr, size_t size);
+    void WriteMemory(DAddr cpu_addr, size_t size, std::string_view source = "unspecified");
 
     /// Download contents of host images to guest memory in a region
     void DownloadMemory(DAddr cpu_addr, size_t size);
@@ -428,6 +487,7 @@ public:
 
     /// Return true when a CPU region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(DAddr addr, size_t size);
+    bool PrepareBufferCopyToImage(GPUVAddr address, size_t size);
 
     [[nodiscard]] bool IsRescaling() const noexcept;
 
@@ -437,7 +497,8 @@ public:
     void CreateChannel(Tegra::Control::ChannelState& channel) final override;
 
     /// Prepare an image to be used
-    void PrepareImage(ImageId image_id, bool is_modification, bool invalidate);
+    void PrepareImage(ImageId image_id, bool is_modification, bool invalidate,
+                      bool color_attachment = false);
 
     Common::SpinRecursiveMutex mutex;
 
@@ -579,11 +640,14 @@ private:
     /// Mark an image as modified from the GPU
     void MarkModification(ImageBase& image) noexcept;
 
+    void ArmImageReadTraps(ImageBase& image);
+
     /// Synchronize image aliases, copying data if needed
     void SynchronizeAliases(ImageId image_id);
 
     /// Prepare an image view to be used
-    void PrepareImageView(ImageViewId image_view_id, bool is_modification, bool invalidate);
+    void PrepareImageView(ImageViewId image_view_id, bool is_modification, bool invalidate,
+                          bool color_attachment = false);
 
     /// Execute copies from one image to the other, even if they are incompatible
     void CopyImage(ImageId dst_id, ImageId src_id, std::vector<ImageCopy> copies);
@@ -728,20 +792,25 @@ private:
     u64 frame_tick = 0;
     u64 sparse_tiles_refreshed = 0; ///< SparseTilesUnmapped images brought up to date
 
+    std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};
-    std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
     /// Guest memory images were uploaded from since the last cold hint (device address, size).
     std::vector<std::pair<DAddr, u64>> uploaded_ranges;
 
     std::deque<PendingUnswizzle> unswizzle_queue;
-    u8 current_unswizzle_frame;
+    u8 current_unswizzle_frame{};
 
     struct FeedbackShadow {
         ImageId id;
         u64 last_frame;
+        ImageId source{};
+        u64 source_tick{};
+        std::optional<ImageCopy> dirty_region{};
     };
     std::vector<FeedbackShadow> feedback_shadows;
+    std::optional<Region2D> feedback_draw_region;
+    ImageId depth_feedback_source{};
 
     // Join caching
     boost::container::small_vector<ImageId, 4> join_overlap_ids;

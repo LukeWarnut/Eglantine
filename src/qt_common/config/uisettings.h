@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <set>
+#include <string_view>
 #include <vector>
 #include <QByteArray>
 #include <QMetaType>
@@ -43,8 +44,6 @@ extern template class Setting<unsigned long long>;
 
 namespace UISettings {
 
-bool IsDarkTheme();
-
 struct ContextualShortcut {
     std::string keyseq;
     std::string controller_keyseq;
@@ -58,25 +57,20 @@ struct Shortcut {
     ContextualShortcut shortcut;
 };
 
-enum class Theme {
-    Default,
-    DefaultColorful,
-    Dark,
-    DarkColorful,
-    MidnightBlue,
-    MidnightBlueColorful,
+struct Theme {
+    const char* name;
+    const char* id;
+    bool dark;
+    bool branded;
+    /// GPU accuracy status badge fills; 0 uses the palette accent.
+    u32 gpu_fast_color = 0;
+    u32 gpu_accurate_color = 0;
 };
 
-static constexpr Theme default_theme{
-#ifdef _WIN32
-    Theme::DarkColorful
-#else
-    Theme::DefaultColorful
-#endif
-};
-
-using Themes = std::array<std::pair<const char*, const char*>, 6>;
-extern const Themes themes;
+inline constexpr char system_theme[] = "system";
+inline constexpr char default_theme[] = "system";
+extern const std::array<Theme, 5> themes;
+const Theme& GetTheme(std::string_view id);
 
 struct GameDir {
     std::string path;
@@ -104,6 +98,7 @@ struct Values {
     Setting<bool> fullscreen{linkage, false, "fullscreen", Category::Ui};
     Setting<bool> show_filter_bar{linkage, true, "showFilterBar", Category::Ui};
     Setting<bool> show_status_bar{linkage, true, "showStatusBar", Category::Ui};
+    Setting<bool> show_session_timer{linkage, true, "showSessionTimer", Category::Ui};
 
     SwitchableSetting<ConfirmStop> confirm_before_stopping{linkage,
                                                            ConfirmStop::Ask_Always,
@@ -169,7 +164,7 @@ struct Values {
 #endif
 
     // Discord RPC
-    Setting<bool> enable_discord_presence{linkage, false, "enable_discord_presence", Category::Ui};
+    Setting<bool> enable_discord_presence{linkage, true, "enable_discord_presence", Category::Ui};
 
     // logging
     Setting<bool> show_console{linkage, false, "showConsole", Category::Ui};
@@ -266,6 +261,13 @@ struct Values {
 
     // perf overlay
     Setting<bool> show_perf_overlay{linkage, false, "show_perf_overlay", Category::UiGameList};
+    /// Item order and visibility for the overlay; a leading '-' hides an item. The default must
+    /// match PerfOverlayDefaultLayout in yuzu/render/perf_overlay_layout.h.
+    Setting<std::string> perf_overlay_layout{
+        linkage, "stats,graph,-specs,resources,-temps,threads,limiter", "perf_overlay_layout",
+        Category::UiGameList};
+    /// The overlay's starting corner: 0 top left, 1 top right, 2 bottom left, 3 bottom right.
+    Setting<u8> perf_overlay_position{linkage, 0, "perf_overlay_position", Category::UiGameList};
 
     // Size & File Types Column
     Setting<bool> show_size{linkage, true, "show_size", Category::UiGameList};

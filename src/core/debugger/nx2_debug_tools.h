@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include "common/common_types.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -107,7 +107,8 @@ struct InputStep {
 [[nodiscard]] std::optional<HID::InjectedInput> InputAt(std::span<const InputStep> steps, u64 start,
                                                         u64 now);
 
-/// The service when EDEN_NX2_DEBUG_SERVER is set and it can listen, otherwise null.
+/// The service when EDEN_NX2_DEBUG_SERVER is set (or, without it, the mcp_debug_server setting
+/// is on) and it can listen, otherwise null.
 [[nodiscard]] std::unique_ptr<Service> MaybeStartService(System& system, std::string title,
                                                          u64 program_id);
 

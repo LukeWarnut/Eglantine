@@ -242,7 +242,8 @@ public:
                                 KMemoryManager::Pool pool, KProcessAddress code_address,
                                 size_t code_size, KSystemResource* system_resource,
                                 KResourceLimit* resource_limit, Core::Memory::Memory& memory,
-                                KProcessAddress aslr_space_start, size_t alias_region_padding);
+                                KProcessAddress aslr_space_start, size_t alias_region_padding,
+                                u64 program_id);
 
     Result FinalizeProcess();
     void Finalize();

@@ -147,6 +147,40 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_, std::size_t requested_p
 
     const auto& program = nup->GetPackages()[*program_index];
     base_title_id = program.title_id;
+
+    // Title metadata lives on the base package (SPEC §5.1), which can still carry it when its
+    // ExeFS is empty and the program boots from the update. Take each field from the base when
+    // present, otherwise keep the program package's.
+    NupContainer::PackageInfo metadata = program;
+    if (base_index && *base_index != *program_index) {
+        const auto& base = nup->GetPackages()[*base_index];
+        if (!base.title_name.empty()) {
+            metadata.title_name = base.title_name;
+        }
+        if (!base.publisher.empty()) {
+            metadata.publisher = base.publisher;
+        }
+        if (!base.source_dump.empty()) {
+            metadata.source_dump = base.source_dump;
+        }
+        if (!base.nacp.empty()) {
+            metadata.nacp = base.nacp;
+        }
+        for (const auto& entry : base.localized_titles) {
+            const auto same = std::ranges::find(metadata.localized_titles, entry.first,
+                                                &std::pair<std::string, std::string>::first);
+            if (same == metadata.localized_titles.end()) {
+                metadata.localized_titles.push_back(entry);
+            } else {
+                *same = entry;
+            }
+        }
+        // A package's default and localized icons are one set, so they come from one package.
+        if (!base.icon.empty() || !base.localized_icons.empty()) {
+            metadata.icon = base.icon;
+            metadata.localized_icons = base.localized_icons;
+        }
+    }
     has_program = true;
 
     const auto exefs = nup->GetExeFSDir(*exefs_index);
@@ -166,21 +200,19 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_, std::size_t requested_p
         display_version = program.display_version.empty() ? DecodeVersion(program.version)
                                                           : program.display_version;
     }
-    nacp_file = BuildNacp(program, display_version);
-    if (!program.nacp.empty()) {
-        title_override = program.title_name;
-    }
-    if (!program.icon.empty()) {
-        icon_file = std::make_shared<FileSys::VectorVfsFile>(program.icon, "icon.dat");
+    nacp_file = BuildNacp(metadata, display_version);
+    title_override = metadata.title_name;
+    if (!metadata.icon.empty()) {
+        icon_file = std::make_shared<FileSys::VectorVfsFile>(metadata.icon, "icon.dat");
     } else {
-        for (const auto& [lang, icon] : program.localized_icons) {
+        for (const auto& [lang, icon] : metadata.localized_icons) {
             if (lang == "en-us") {
                 icon_file = std::make_shared<FileSys::VectorVfsFile>(icon, "icon_" + lang + ".dat");
             }
         }
-        if (icon_file == nullptr && !program.localized_icons.empty()) {
+        if (icon_file == nullptr && !metadata.localized_icons.empty()) {
             icon_file = std::make_shared<FileSys::VectorVfsFile>(
-                program.localized_icons.front().second, "icon.dat");
+                metadata.localized_icons.front().second, "icon.dat");
         }
     }
 }
@@ -209,7 +241,8 @@ AppLoader::LoadResult AppLoader_NUP::Load(Kernel::KProcess& process, Core::Syste
 
     // Publish only after loading succeeds, before the guest can enumerate content.
     // Switch 2 edition programs can retain their Switch 1 application's DLC IDs.
-    FileSys::SetLooseAOC(nup->GetAddonRomFS(AddonApplicationId()));
+    FileSys::SetLooseAOC(nup->GetAddonRomFS(AddonApplicationId(), AlternateAddonApplicationId()),
+                        base_title_id);
 
     system.GetFileSystemController().RegisterProcess(
         process.GetProcessId(), base_title_id,
@@ -317,6 +350,20 @@ u64 AppLoader_NUP::AddonApplicationId() const {
                : base_title_id;
 }
 
+u64 AppLoader_NUP::AlternateAddonApplicationId() const {
+    const u64 native_base = FileSys::GetBaseTitleID(base_title_id);
+    const u64 legacy_base = FileSys::GetSwitch1ApplicationID(native_base);
+    if (native_base == legacy_base || (base_title_id & 0xF) == 0) {
+        return 0;
+    }
+
+    const u64 preferred = FileSys::GetBaseTitleID(AddonApplicationId());
+    if (preferred == native_base) {
+        return legacy_base;
+    }
+    return preferred == legacy_base ? native_base : 0;
+}
+
 ResultStatus AppLoader_NUP::ReadAddOnContent(std::vector<std::pair<u64, u32>>& out_content) {
     if (nup->GetStatus() != ResultStatus::Success) {
         return nup->GetStatus();
@@ -324,7 +371,8 @@ ResultStatus AppLoader_NUP::ReadAddOnContent(std::vector<std::pair<u64, u32>>& o
     if (!has_program) {
         return ResultStatus::ErrorNotInitialized;
     }
-    for (const auto& package : nup->GetAddonPackages(AddonApplicationId())) {
+    for (const auto& package :
+         nup->GetAddonPackages(AddonApplicationId(), AlternateAddonApplicationId())) {
         out_content.emplace_back(package.title_id, package.version);
     }
     return ResultStatus::Success;

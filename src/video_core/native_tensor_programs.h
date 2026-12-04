@@ -4,6 +4,7 @@
 #pragma once
 
 #include "common/common_types.h"
+#include "common/game_ids.h"
 
 namespace VideoCommon {
 
@@ -14,22 +15,24 @@ enum class NativeTensorLowering : u8 {
     Compact, ///< one call of a shared helper per HMMA; needs compute shaders 32 threads wide
 };
 
-inline constexpr u64 DonkeyKongBananzaProgramId = 0x040074A01BF12000ULL;
-inline constexpr u64 OcarinaOfTimeProgramId = 0x0400486024DEC000ULL;
-
 /// The titles whose tensor programs are lowered at all, chosen per title, not per dispatch.
 /// Donkey Kong Bananza's programs write nothing when rejected (the screen is purple from its mode
 /// select on). Ocarina of Time draws its final image through an 11-program network after the
-/// tonemap. Other titles keep them rejected: emulating title 4's network takes the host driver
-/// minutes to compile.
+/// tonemap. Yoshi and the Mysterious Book renders levels at 540p docked (360p handheld) with a
+/// jittered camera and upscales through its network: the bilinear stand-in shimmers and stays at
+/// that resolution. Its network smears in handheld mode in the compact form, so it takes the
+/// expansion. Other titles keep them rejected: emulating title 4's network takes the host
+/// driver minutes to compile.
 [[nodiscard]] constexpr bool LowersNativeTensorPrograms(u64 program_id) noexcept {
-    return program_id == DonkeyKongBananzaProgramId || program_id == OcarinaOfTimeProgramId;
+    return program_id == Common::GameIds::DonkeyKongBananzaProgramId ||
+           program_id == Common::GameIds::OcarinaOfTimeProgramId ||
+           program_id == Common::GameIds::YoshiProgramId;
 }
 
 /// Of those, the titles lowered in the compact form where compute shaders can be created 32
 /// threads wide (the helper shuffles across 32 lanes).
 [[nodiscard]] constexpr bool UsesCompactNativeTensorPrograms(u64 program_id) noexcept {
-    return program_id == OcarinaOfTimeProgramId;
+    return program_id == Common::GameIds::OcarinaOfTimeProgramId;
 }
 
 /// The lowering for `program_id`'s compute programs when the host can (`guest_warp_compute`) or

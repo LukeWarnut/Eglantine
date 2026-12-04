@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -162,6 +163,10 @@ public:
         return fragment_has_color0_output;
     }
 
+    bool SelectsViewport() const noexcept {
+        return selects_viewport;
+    }
+
     /// Color components of a render target the fragment shader writes, as VkColorComponentFlags
     VkColorComponentFlags ColorOutputMask(size_t render_target) const noexcept {
         return (color_output_mask >> (render_target * 4)) & 0xF;
@@ -245,8 +250,8 @@ public:
 
     void AddTransition(GraphicsPipeline* transition);
 
-    bool Configure(bool is_indexed) {
-        return configure_func(this, is_indexed);
+    bool Configure(bool is_indexed, bool use_generated_indices) {
+        return !IsRejected() && configure_func(this, is_indexed, use_generated_indices);
     }
 
     [[nodiscard]] GraphicsPipeline* Next(const GraphicsPipelineCacheKey& current_key) noexcept;
@@ -271,12 +276,54 @@ public:
     }
 
     [[nodiscard]] bool IsBuilt() const noexcept {
-        return is_built.load(std::memory_order::relaxed);
+        return is_built.load(std::memory_order::acquire);
     }
+
+    [[nodiscard]] bool IsRejected() const noexcept {
+        return IsBuilt() && !pipeline;
+    }
+
+    /// The host pipeline, null until built (frame dump "pipeline" entries).
+    [[nodiscard]] VkPipeline Handle() const noexcept {
+        return is_built.load(std::memory_order::acquire) ? *pipeline : VK_NULL_HANDLE;
+    }
+
+    /// Whether the pipeline was linked from graphics pipeline library parts, not compiled whole.
+    [[nodiscard]] bool LinkedFromParts() const noexcept {
+        return is_built.load(std::memory_order::acquire) && linked_from_parts;
+    }
+
+    /// What a stage was built from, for frame dump "pipeline" entries.
+    struct StageDebug {
+        /// One environment read its translation made (StageCache::Translation::Read).
+        struct Read {
+            u8 kind;
+            u32 a, b, c;
+            u64 value;
+        };
+        u64 spirv_hash{};
+        /// 0: no stage cache translation, 1: translated for this pipeline, 2: reused from the
+        /// stage cache.
+        u8 source{};
+        std::vector<Read> reads;
+    };
+
+    void SetStageDebug(std::array<StageDebug, NUM_STAGES> stage_debug_) {
+        stage_debug = std::move(stage_debug_);
+    }
+
+    void SetDepthFeedback(VideoCommon::DepthFeedback feedback) {
+        depth_feedback = feedback;
+    }
+
+    /// The stages as a JSON field (`,"stages":[...]`) for the frame dump.
+    [[nodiscard]] std::string StageDebugJson() const;
 
     template <typename Spec>
     static auto MakeConfigureSpecFunc() {
-        return [](GraphicsPipeline* pl, bool is_indexed) { return pl->ConfigureImpl<Spec>(is_indexed); };
+        return [](GraphicsPipeline* pl, bool is_indexed, bool use_generated_indices) {
+            return pl->ConfigureImpl<Spec>(is_indexed, use_generated_indices);
+        };
     }
 
     void SetEngine(Tegra::Engines::Maxwell3D* maxwell3d_, Tegra::MemoryManager* gpu_memory_) {
@@ -289,7 +336,7 @@ private:
     void RunBuild();
 
     template <typename Spec>
-    bool ConfigureImpl(bool is_indexed);
+    bool ConfigureImpl(bool is_indexed, bool use_generated_indices);
 
     bool ConfigureDraw(const RescalingPushConstant& rescaling,
                        const RenderAreaPushConstant& render_are, bool is_indexed);
@@ -316,7 +363,7 @@ private:
     GuestDescriptorQueue& guest_descriptor_queue;
     DescriptorBufferRing& descriptor_buffer_ring;
 
-    bool (*configure_func)(GraphicsPipeline*, bool){};
+    bool (*configure_func)(GraphicsPipeline*, bool, bool){};
 
     std::vector<GraphicsPipelineCacheKey> transition_keys;
     std::vector<GraphicsPipeline*> transitions;
@@ -334,6 +381,9 @@ private:
     bool fill_library_parts{};
     /// Set by MakePipeline when it compiled whole a pipeline that could link from parts.
     bool compiled_whole_for_library{};
+    /// Set by MakePipeline when the pipeline was linked from library parts.
+    bool linked_from_parts{};
+    std::array<StageDebug, NUM_STAGES> stage_debug{};
     /// A queued QueueLibraryParts task checks `cancelled` under `mutex`: the destructor sets it,
     /// waiting for a task that runs.
     struct LibraryPartsTask {
@@ -343,7 +393,11 @@ private:
     std::shared_ptr<LibraryPartsTask> library_parts_task;
 
     std::array<Shader::Info, NUM_STAGES> stage_infos;
+    VideoCommon::DepthFeedback depth_feedback{};
     std::array<std::vector<VideoCommon::TextureHandleCache>, NUM_STAGES> handle_caches;
+    VideoCommon::SampledBindingMemo sampled_bindings;
+    bool direct_sampled_bindings{};
+    u8 sampled_binding_misses{};
     std::array<u32, 5> enabled_uniform_buffer_masks{};
     VideoCommon::UniformBufferSizes uniform_buffer_sizes{};
     u64 nx2_skip_contents{}; ///< ... and its uniform bytes' hash
@@ -353,6 +407,7 @@ private:
     std::vector<SampledImage> sampled_images;
     u32 num_textures{};
     bool fragment_has_color0_output{};
+    bool selects_viewport{};
     u32 color_output_mask{};
     bool writes_storage{};
     bool has_render_area_push_constants{};
@@ -374,6 +429,7 @@ private:
     u32 last_descriptor_buffer_chunk{};
     u64 last_descriptor_buffer_generation{};
     std::array<u32, 6> last_rescaling_words{};
+    std::array<u32, 4> last_rectangle_words{};
     bool has_pushed_rescaling{false};
     u64 last_configure_recording_epoch{~u64{0}};
     std::array<f32, 4> last_render_area_words{};

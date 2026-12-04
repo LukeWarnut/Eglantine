@@ -8,9 +8,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
 Executes the command lists the NVN recorder (`src/video_core/nvn`) produces, directly on Vulkan.
 It implements `VideoCommon::Nvn::Sink` and is only constructed when the NVN HLE is chosen for the
 game (`Settings::ResolveNvnHle`: `EDEN_NX2_NVN_HLE` (anything but `0` = on, `0` = off) when set, else
-the `graphics_path` setting, default HLE, for a Switch 2 program); with the HLE off nothing in this
-directory runs. The choice and its reason are logged (`[nvn] graphics path: ...`). A Vulkan device
-without buffer device addresses or 64-bit shader integers, a failed context creation, or a renderer
+the `graphics_path` setting for a Switch 2 program; the emulated GPU is the default and VTX-HLE is
+opt-in); with the HLE off nothing in this directory runs. The choice and its reason are logged
+(`[nvn] graphics path: ...`). A Vulkan device without buffer device addresses or 64-bit shader
+integers, a failed context creation, or a renderer
 that is not Vulkan leave the game on the emulated GPU (one log line each; the bridge's first NVN
 call finds no sink and passes through to the game's own NVN).
 
@@ -2259,10 +2260,9 @@ texture/buffer a draw bound, by reason.
   EQUAL the terrain of the first area and the platform render the same as with LESS_OR_EQUAL; a
   LEQUAL+depth-write probe (`EDEN_NX2_NVN_DEPTH_PROBE=1`) only moves depth for fur shells and a few
   alpha-tested props (1.7% of the pixels, not ulp-level).
-- **Window origin.** NVN clip space is OpenGL's and row 0 of a render target is its top, so viewports
-  are always negative-height and the NVN winding is the Vulkan one (`nvn_viewport.h`); the origin only
-  places the rectangle. With the old rule (positive height for UPPER_LEFT) DK's G-buffer was stored
-  upside down and render-to-texture text (world banner) was sampled flipped.
+- **Window origin.** Both modes center the viewport at `y + height / 2` and use the scissor's Y
+  coordinate directly. LOWER_LEFT uses a positive viewport height and UPPER_LEFT uses a negative
+  one (`nvn_viewport.h`).
 - **Handles of the wrong dimensionality.** DK binds 1x1 / 4x4 2D placeholder textures to slots a
   shader samples as 3D / cube / cube array; they stay a counted dummy fallback (3 draws per frame in
   the cave, DK's head light). Handle words read from a uniform buffer are rebased with the bound

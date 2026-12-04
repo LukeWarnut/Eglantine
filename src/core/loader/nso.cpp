@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "common/common_funcs.h"
+#include "common/game_ids.h"
 #include "common/game_presets.h"
 #include "common/hex_util.h"
 #include "common/logging.h"
@@ -32,7 +33,6 @@
 #include "core/hle/nvn/config.h"
 #include "core/hle/nvn/hle_call.h"
 #include "core/hle/nvn/thunk_encoding.h"
-#include "core/hle/service/nx2_frame_interval.h"
 #include "core/hle/service/nx2_oot_time.h"
 #include "core/loader/nso.h"
 #include "core/memory.h"
@@ -189,7 +189,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
 
     // Star Fox output pacing for the tested build. The engine's explicit-rate path
     // updates its render delta as well; simulation timing and the guest clock stay unchanged.
-    if (name == "main" && process.GetProgramId() == 0x0400E88025B1A000ULL) {
+    if (name == "main" && process.GetProgramId() == Common::GameIds::StarFoxProgramId) {
         constexpr u32 Fps = 60;
         constexpr size_t Offset = 0xB444ADC;
         constexpr std::array<u32, 3> Original{0xBD4223E1, 0x1E202028, 0x540000ED};
@@ -298,7 +298,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     u64 frame_interval_offset = 0;
     u64 frame_interval_source_offset = 0;
     if (name == "main" &&
-        process.GetProgramId() == Service::Nx2FrameInterval::HyruleWarriorsProgramId) {
+        process.GetProgramId() == Common::GameIds::HyruleWarriorsProgramId) {
         const auto& text = nso_header.segments[0];
         const u8* const image = codeset.memory.data() + module_start;
         const u64 image_end = codeset.memory.size() - module_start;
@@ -390,10 +390,16 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     }
 #endif
 
-    // NVN bridge: the sdk module gets a thunk region appended in both passes, so the process
-    // code layout stays consistent. Off (no switch set) means nothing here runs.
+    // Reserve the thunk region in both passes so the process code layout stays consistent.
     u32 nvn_region_offset = 0;
-    if (name == "sdk" && Core::NvnHle::ConfigFromEnvironment().AnyEnabled()) {
+    const auto nvn_config = Core::NvnHle::ConfigFromEnvironment();
+    std::optional<Core::NvnHle::StandaloneBootstrap> standalone_nvn;
+    if (name == "main" && nvn_config.hle && Settings::CurrentProgramIsSwitch2()) {
+        const auto& text = nso_header.segments[0];
+        standalone_nvn = Core::NvnHle::FindStandaloneBootstrap(
+            std::span{codeset.memory}.subspan(module_start), text.location, text.size);
+    }
+    if ((name == "sdk" && nvn_config.AnyEnabled()) || standalone_nvn) {
         bool allowed = true;
 #ifdef HAS_NCE
         allowed = patch == nullptr;
@@ -465,7 +471,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
             }
             Core::NvnHle::Bridge::Instance().PrepareSdk(
                 {std::span{codeset.memory}, nvn_region_offset, load_base,
-                 Common::HexToString(nso_header.build_id)});
+                 Common::HexToString(nso_header.build_id), standalone_nvn});
         }
     }
     if (name == "sdk" && nvn_region_offset == 0 && process.IsApplication()) {
@@ -475,7 +481,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
                  choice.hle ? "the NVN bridge is not available with this CPU backend"
                             : Settings::NvnHleReasonText(choice.reason));
     }
-    if (name == "main" && process.GetProgramId() == Service::Nx2OotTime::ProgramId) {
+    if (name == "main" && process.GetProgramId() == Common::GameIds::OcarinaOfTimeProgramId) {
         const size_t hook = module_start + Service::Nx2OotTime::HookOffset;
         u32 word = 0;
         if (codeset.memory.size() >= hook + sizeof(word)) {

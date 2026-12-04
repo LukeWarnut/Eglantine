@@ -381,7 +381,7 @@ struct Values {
     // workers (the draw waits), else on the replay thread. Read when the Vulkan device and the
     // NVN pipeline cache are created.
     SwitchableSetting<bool> nvn_pipeline_library{linkage,
-                                                 false,
+                                                 true,
                                                  "nvn_pipeline_library",
                                                  Category::Renderer,
                                                  Specialization::Default,
@@ -628,7 +628,12 @@ struct Values {
                                                   Category::RendererAdvanced,
                                                   Specialization::Countable};
 
-    SwitchableSetting<NvdecEmulation> nvdec_emulation{linkage, NvdecEmulation::Cpu,
+    SwitchableSetting<NvdecEmulation> nvdec_emulation{linkage,
+#ifdef __ANDROID__
+                                                      NvdecEmulation::Cpu,
+#else
+                                                      NvdecEmulation::Gpu,
+#endif
                                                       "nvdec_emulation", Category::RendererAdvanced};
 
     SwitchableSetting<AnisotropyMode, true> max_anisotropy{linkage,
@@ -721,7 +726,7 @@ struct Values {
     // GPU threads (Mario Kart World: 60-700 ms every 600 frames); WhenRamIsLow only marks it to be
     // reclaimed first, and pages it out while the system is short of memory.
     Setting<ColdHintMode> cold_hint_mode{linkage,
-                                         ColdHintMode::Off,
+                                         ColdHintMode::WhenRamIsLow,
                                          "cold_hint_mode",
                                          Category::RendererMemory,
                                          Specialization::Default,
@@ -1083,6 +1088,11 @@ struct Values {
     Setting<u16> mcp_port{linkage, 6544, "mcp_port", Category::Debugging};
     Setting<bool> mcp_allow_writes{linkage, false, "mcp_allow_writes", Category::Debugging};
     Setting<std::string> mcp_token{linkage, std::string{}, "mcp_token", Category::Debugging};
+    // NX2 debug server (docs/nx2/debug-mcp.mdx) on 127.0.0.1:<port> at each game start, unless
+    // EDEN_NX2_DEBUG_SERVER is set. The mcp_ prefix keeps both hidden from MCP agents.
+    Setting<bool> mcp_debug_server{linkage, false, "mcp_debug_server", Category::Debugging};
+    Setting<u16> mcp_debug_server_port{linkage, 6545, "mcp_debug_server_port",
+                                       Category::Debugging};
     SwitchableSetting<std::string> program_args{linkage,
                                                 std::string(),
                                                 "program_args",
