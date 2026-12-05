@@ -1305,15 +1305,15 @@ struct AmpereBranchTableInfo {
     case 0x305: case 0xb05: case 0xd05: { // F2I
         const u32 mode = insn.words[2] & ~(opcode == 0xd05 ? 0x08000000U : 0U);
         const bool half = opcode == 0x305 && (mode & ~0xc100U) == 0x00103000U;
-        const bool small = mode == 0x00212800U;
-        // NVN sets .NTZ (bit 77), Mesa NAK leaves it clear on the 32-bit forms.
+        // NVN sets .NTZ (bit 77), Mesa NAK leaves it clear, on every form.
         const u32 rounded = mode | 0x2000U;
+        const bool small = rounded == 0x00212800U;
         const bool floor = (rounded & ~0x10100U) == 0x00207000U;
         const bool nearest = (rounded & ~0x10100U) == 0x00203000U;
         const bool round_up = (rounded & ~0x10100U) == 0x0020b000U;
-        const bool signed_byte = opcode == 0x305 && mode == 0x0021e100U;
-        const bool short_trunc = opcode == 0x305 && (mode & ~0x100U) == 0x0021e800U;
-        const bool unsigned_byte = opcode == 0x305 && (mode & ~0x10000U) == 0x0020e000U;
+        const bool signed_byte = opcode == 0x305 && rounded == 0x0021e100U;
+        const bool short_trunc = opcode == 0x305 && (rounded & ~0x100U) == 0x0021e800U;
+        const bool unsigned_byte = opcode == 0x305 && (rounded & ~0x10000U) == 0x0020e000U;
         const bool abs = opcode != 0xd05 && !half && insn.Bits(62, 1) != 0U;
         const bool neg = opcode != 0xd05 && !half && insn.Bits(63, 1) != 0U;
         if ((!half && !small && !floor && !nearest && !round_up && !signed_byte && !short_trunc &&

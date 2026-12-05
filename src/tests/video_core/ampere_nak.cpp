@@ -103,6 +103,7 @@ TEST_CASE("Ampere frontend accepts Mesa NAK encodings", "[ampere]") {
         Case{"SHF.L.W.S32 imm", {{0x01037819, 0x00000008, 0x00000cff, 0x000fc200}}},
         Case{"SHF.L.W.U64 imm", {{0x46497819, 0x00000004, 0x00000aff, 0x000fc600}}},
         Case{"F2I.FTZ.TRUNC no NTZ", {{0x00017305, 0x00000001, 0x0021d100, 0x000e0200}}},
+        Case{"F2I.S16.TRUNC no NTZ", {{0x00017305, 0x00000001, 0x0021c900, 0x008ec200}}},
         Case{"F2I.U32 no NTZ", {{0x00007305, 0x00000000, 0x0021d000, 0x000fe200}}},
         Case{"I2F.F32.U32", {{0x00047306, 0x00000004, 0x00201000, 0x002e0200}}},
         Case{"FMUL.DNZ", {{0x01017220, 0x00000003, 0x004010ff, 0x000fc200}}},

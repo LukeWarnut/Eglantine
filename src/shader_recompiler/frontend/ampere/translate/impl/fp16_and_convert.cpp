@@ -580,15 +580,15 @@ void TranslatorVisitor::F2I(const Instruction& insn) {
     const u32 dest = insn.Bits(16, 8);
     const u32 mode = insn.words[2] & ~(opcode == 0xd05U ? 0x08000000U : 0U);
     const bool half = opcode == 0x305U && (mode & ~0xc100U) == 0x00103000U;
-    const bool small = mode == 0x00212800U;
-    // NVN sets .NTZ (bit 77), Mesa NAK leaves it clear on the 32-bit forms.
+    // NVN sets .NTZ (bit 77), Mesa NAK leaves it clear, on every form.
     const u32 rounded_mode = mode | 0x2000U;
+    const bool small = rounded_mode == 0x00212800U;
     const bool floor = (rounded_mode & ~0x10100U) == 0x00207000U;
     const bool nearest = (rounded_mode & ~0x10100U) == 0x00203000U;
     const bool round_up = (rounded_mode & ~0x10100U) == 0x0020b000U;
-    const bool signed_byte = opcode == 0x305U && mode == 0x0021e100U;
-    const bool short_trunc = opcode == 0x305U && (mode & ~0x100U) == 0x0021e800U;
-    const bool unsigned_byte = opcode == 0x305U && (mode & ~0x10000U) == 0x0020e000U;
+    const bool signed_byte = opcode == 0x305U && rounded_mode == 0x0021e100U;
+    const bool short_trunc = opcode == 0x305U && (rounded_mode & ~0x100U) == 0x0021e800U;
+    const bool unsigned_byte = opcode == 0x305U && (rounded_mode & ~0x10000U) == 0x0020e000U;
     const bool is_signed = insn.Bits(72, 1) != 0U;
     const bool ftz = insn.Bits(80, 1) != 0U;
 
