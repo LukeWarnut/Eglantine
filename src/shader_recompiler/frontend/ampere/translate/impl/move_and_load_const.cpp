@@ -165,7 +165,7 @@ void TranslatorVisitor::LDC(const Instruction& insn) {
     if (insn.Bits(0, 12) == 0x582U) { // cx[URh][Ra + imm]
         const u32 index_reg = insn.Bits(64, 8);
         const IR::U64 address = BindlessCbufAddress(
-            insn.Bits(24, 6), insn.Bits(38, 16),
+            insn.Bits(24, 6), index_reg == 255U ? insn.Bits(38, 16) : IndexedConstantOffset(insn),
             index_reg == 255U ? std::nullopt : std::optional<IR::U32>{R(index_reg)});
         EmitBindlessLoad(ir, address, width,
                          [&](u32 component, const IR::U32& value) { R(dest + component, value); });
@@ -173,8 +173,9 @@ void TranslatorVisitor::LDC(const Instruction& insn) {
     }
     const u32 bank = CbufBank(insn);
     const IR::U32 imm_bank{ir.Imm32(bank)};
-    const u32 base = ConstantOffset(insn);
-    const IR::U32 address{insn.Bits(24, 8) == 255U && mode == 0U
+    const bool indexed = insn.Bits(24, 8) != 255U;
+    const u32 base = indexed ? IndexedConstantOffset(insn) : ConstantOffset(insn);
+    const IR::U32 address{!indexed && mode == 0U
                               ? MeshDriverOffset(bank, base)
                               : IR::U32{ir.IAdd(R(insn.Bits(24, 8)), ir.Imm32(base))}};
 
@@ -198,12 +199,12 @@ void TranslatorVisitor::ULDC(const Instruction& insn) {
                          [&](u32 component, const IR::U32& value) { UR(dest + component, value); });
         return;
     }
-    const u32 raw_offset = ConstantOffset(insn);
+    const bool indexed = opcode == 0xabb && insn.Bits(24, 8) != 63U;
+    const u32 raw_offset = indexed ? IndexedConstantOffset(insn) : ConstantOffset(insn);
     const u32 bank = CbufBank(insn);
     const IR::U32 index{ir.Imm32(bank)};
-    const IR::U32 offset{opcode == 0xabb && insn.Bits(24, 8) != 63U
-                             ? IR::U32{ir.IAdd(UR(insn.Bits(24, 8)), ir.Imm32(raw_offset))}
-                             : MeshDriverOffset(bank, raw_offset)};
+    const IR::U32 offset{indexed ? IR::U32{ir.IAdd(UR(insn.Bits(24, 8)), ir.Imm32(raw_offset))}
+                                 : MeshDriverOffset(bank, raw_offset)};
     EmitConstantLoad(ir, index, offset, width, [&](u32 component, const IR::U32& value) {
         UR(dest + component, value);
     });

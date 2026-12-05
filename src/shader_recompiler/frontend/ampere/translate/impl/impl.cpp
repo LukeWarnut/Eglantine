@@ -149,7 +149,10 @@ IR::U64 TranslatorVisitor::BindlessCbufAddress(u32 handle, u32 offset,
         hi = ir.IAdd(hi, IR::U32{ir.Select(carry, ir.Imm32(1U), ir.Imm32(0U))});
     }
     const IR::U64 base = ir.PackUint2x32(ir.CompositeConstruct(lo, hi));
-    return offset == 0U ? base : IR::U64{ir.IAdd(base, ir.Imm64(u64{offset}))};
+    // A register-indexed offset may be negative (IndexedConstantOffset).
+    return offset == 0U ? base
+                        : IR::U64{ir.IAdd(base, ir.Imm64(static_cast<u64>(static_cast<s64>(
+                                                    static_cast<s32>(offset)))))};
 }
 
 IR::U32 TranslatorVisitor::ReadCbuf32(const Instruction& insn) {

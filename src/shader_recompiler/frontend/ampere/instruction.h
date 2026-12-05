@@ -48,6 +48,12 @@ constexpr u32 PackedRootTableBank = 17;
     return insn.Bits(38, 16) + table_offset;
 }
 
+/// ConstantOffset of a register-indexed load (c[b][Ra + imm]): the immediate is signed, so Mesa
+/// NAK folds palette[id - 2] into c[0x1][R + -0x18].
+[[nodiscard]] constexpr u32 IndexedConstantOffset(const Instruction& insn) noexcept {
+    return ConstantOffset(insn) - (insn.Bits(53, 1) != 0U ? 0x10000U : 0U);
+}
+
 /// cx[URh][offset] as an ALU operand (bit 91, Mesa NAK on NVK): URh:URh+1 (bits 32-37) is a
 /// bindless constant buffer handle. Validators and translators see the instruction as reading
 /// c[0][offset] (WithoutBindlessCbuf); the translator reads the word through the handle.

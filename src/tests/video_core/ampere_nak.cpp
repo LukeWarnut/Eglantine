@@ -273,3 +273,38 @@ TEST_CASE("Ampere SHF.L low word stays a 32-bit shift", "[ampere]") {
 }
 
 } // namespace
+
+namespace {
+
+TEST_CASE("Ampere indexed LDC offsets are signed", "[ampere]") {
+    // ounce-rt's palette[id - 2]: IMAD.U32 R43, R43, 0xc, RZ; LDC R47, c[0x1][R43+-0x18];
+    // STS [RZ], R47; EXIT. Read as +0xffe8 the load missed the palette and the spheres went grey.
+    const std::array<Instruction, 4> code{{
+        {{0x2b2b7824, 0x0000000c, 0x000e00ff, 0x000fc800}},
+        {{0x2b2f7b82, 0x007ffa00, 0x00000800, 0x0004c200}},
+        {{0xff007388, 0x0000002f, 0x00000800, 0x000fe200}},
+        EXIT,
+    }};
+    const auto analysis = AnalyzeProgram(code);
+    INFO(analysis.error);
+    REQUIRE(static_cast<bool>(analysis));
+    Pools pools;
+    const auto program = Translate(pools, code, analysis);
+    bool negative = false;
+    for (const auto* block : program.blocks) {
+        for (const auto& inst : block->Instructions()) {
+            if (inst.GetOpcode() != Shader::IR::Opcode::IAdd32) {
+                continue;
+            }
+            for (size_t arg = 0; arg < 2; ++arg) {
+                if (inst.Arg(arg).IsImmediate()) {
+                    CHECK(inst.Arg(arg).U32() != 0xffe8U);
+                    negative |= inst.Arg(arg).U32() == 0xffffffe8U;
+                }
+            }
+        }
+    }
+    CHECK(negative);
+}
+
+} // namespace
