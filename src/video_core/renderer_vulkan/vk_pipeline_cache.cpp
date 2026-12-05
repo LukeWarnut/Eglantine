@@ -99,8 +99,9 @@ using VideoCommon::GraphicsEnvironment;
 // translated again at boot and written back under the new one. Bump MIN_COMPATIBLE_CACHE_VERSION
 // too only when the record layout (environment or key serialization) changes, which deletes older
 // caches. 38 removes unused tensor flags from direct Ampere keys, which are stored in the records.
-// 44: merged with hbmenu-ai (NVK uniform buffer handles loaded from memory, packed root tables).
-constexpr u32 CACHE_VERSION = 44;
+// 45: merges hbmenu-ai (NVK uniform buffer handles loaded from memory, packed root tables) with
+// upstream 44 (mesh global load output parameters).
+constexpr u32 CACHE_VERSION = 45;
 static_assert(CACHE_VERSION == VideoCommon::ShaderWarm::WarmCacheVersion,
               "Shader precache files use the pipeline cache version");
 constexpr u32 MIN_COMPATIBLE_CACHE_VERSION = 43;
@@ -743,6 +744,8 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .has_broken_fp32_denorm_flush = driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
         .has_broken_mesh_global_memory_calls =
             device.IsNvidia() && device.GetNvidiaArch() <= NvidiaArchitecture::Arch_Pascal,
+        .mesh_global_load_output_parameters =
+            Shader::Backend::SPIRV::MeshGlobalLoadOutputParametersEnabled(),
         .ignore_nan_fp_comparisons = false,
         .has_broken_spirv_subgroup_mask_vector_extract_dynamic =
             driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY &&
@@ -1048,6 +1051,16 @@ bool PipelineCache::IsIndirectResetShader() const {
 }
 
 namespace {
+void NormalizeSampleMask(FixedPipelineState& state, const Device& device) {
+    constexpr auto single_sample = Tegra::Texture::MsaaMode::Msaa1x1;
+    constexpr std::array<u32, 2> default_mask{~0u, ~0u};
+    if (state.sample_mask != default_mask && state.msaa_mode == single_sample &&
+        MaxwellToVK::RasterSampleMode(device, single_sample, state.coverage_raster_mode,
+                                      state.depth_enabled) == single_sample) {
+        state.sample_mask = default_mask;
+    }
+}
+
 size_t GraphicsFastCacheSlot(const GraphicsPipelineCacheKey& key, size_t size) {
     const auto* const bytes = reinterpret_cast<const u8*>(&key);
     const size_t length = key.Size();
@@ -1106,6 +1119,7 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool is_indexed) {
     if (refresh_state) {
         graphics_key.state.Refresh(*maxwell3d, dynamic_features);
         graphics_key.state.use_array_instance_id.Assign(draw_state.use_array_instance_id);
+        NormalizeSampleMask(graphics_key.state, device);
     }
     const auto& fragment = shader_infos[static_cast<size_t>(Maxwell::ShaderType::Pixel)];
     graphics_key.state.RefreshFragmentDepthClampRange(
@@ -1574,6 +1588,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         }
 
         const u64 stored_hash = key.Hash();
+        NormalizeSampleMask(key.state, device);
         if (key.state.fragment_depth_clamp_range != std::array<u32, 2>{} &&
             std::ranges::none_of(envs, [](const FileEnvironment& env) {
                 return env.ShaderStage() == Shader::Stage::Fragment &&
@@ -1591,7 +1606,10 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
             if (const auto it = used_pipelines.find(stored_hash); it != used_pipelines.end()) {
                 const u8 age = it->second;
                 used_pipelines.erase(it);
-                used_pipelines.try_emplace(hash, age);
+                const auto [normalized, inserted] = used_pipelines.try_emplace(hash, age);
+                if (!inserted) {
+                    normalized->second = std::min(normalized->second, age);
+                }
                 driver_updated = true;
             }
         }
@@ -3657,18 +3675,22 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
                                                                                   : nullptr,
         new_pipeline && library_cache);
     pipeline->SetStageDebug(std::move(stage_debug));
-    const auto* fragment_env = stage_envs[static_cast<size_t>(Maxwell::ShaderType::Pixel)];
-    if (fragment_env && Settings::GetCurrentProgramID() == Common::GameIds::SplatoonRaidersProgramId) {
-        if (const auto native = fragment_env->NativeAmpereProgram()) {
-            const u64 native_key = Shader::Ampere::NativeProgramKey(native->code);
+    const auto* vertex_env = stage_envs[vertex_index];
+    if (vertex_env && Settings::GetCurrentProgramID() == Common::GameIds::SplatoonRaidersProgramId) {
+        if (const auto native = vertex_env->NativeAmpereProgram()) {
             // Both the depth-writing water surface and the following refraction draws use the
             // opaque scene depth. Sampling the live attachment can read the water's own depth.
-            constexpr u64 water_surface = 0x39faacf9d415f528ULL;
-            constexpr u64 water_refraction = 0x45387b4dfc2d3120ULL;
-            if (native_key == water_surface) {
+            constexpr u64 water_surface_vertex = 0x813a71b3c0726ab0ULL;
+            constexpr u64 water_refraction_vertex = 0x41f3bd9ce4820e3eULL;
+            constexpr u64 alternate_water_refraction_vertex = 0x4d0918cd46cffdc9ULL;
+            switch (Shader::Ampere::NativeProgramKey(native->code)) {
+            case water_surface_vertex:
                 pipeline->SetDepthFeedback(VideoCommon::DepthFeedback::Capture);
-            } else if (native_key == water_refraction) {
+                break;
+            case water_refraction_vertex:
+            case alternate_water_refraction_vertex:
                 pipeline->SetDepthFeedback(VideoCommon::DepthFeedback::Reuse);
+                break;
             }
         }
     }
@@ -4332,6 +4354,14 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(ShaderPools& pool
     }
     Shader::RuntimeInfo runtime_info;
     runtime_info.nan_safe_min_max = VideoCommon::Nx2Knob::NanSafeMinMaxOn();
+    if (driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+        Settings::GetCurrentProgramID() == Common::GameIds::OcarinaOfTimeProgramId) {
+        if (const auto native = env.NativeAmpereProgram()) {
+            constexpr u64 forest_temple_foliage = 0x394cb954427f6336ULL;
+            runtime_info.compute_global_load_output_parameters =
+                Shader::Ampere::NativeProgramKey(native->code) == forest_temple_foliage;
+        }
+    }
     Shader::Backend::Bindings bindings;
     std::vector<u32> code;
     if (const auto error = TryEmitSPIRV(profile, runtime_info, program, bindings, code)) {

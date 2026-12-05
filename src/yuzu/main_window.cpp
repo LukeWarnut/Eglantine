@@ -19,6 +19,7 @@
 #include "common/settings_enums.h"
 #include "frontend_common/settings_generator.h"
 #include "render/performance_overlay.h"
+#include "render/shader_status_overlay.h"
 #ifdef HAS_RESHADE
 #include "configuration/configure_post_processing.h"
 #include "video_core/post_processing/fx_preset.h"
@@ -28,6 +29,7 @@
 #include "main_window.h"
 #include "network/network.h"
 #include "qt_common/discord/discord.h"
+#include "qt_common/icons.h"
 #include "ui_main.h"
 
 // Other Yuzu stuff //
@@ -448,12 +450,6 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 #endif
     statusBar()->hide();
 
-    auto fallback_icon_paths = QIcon::fallbackSearchPaths();
-    fallback_icon_paths.append(QStringLiteral(":/icons"));
-    QIcon::setFallbackSearchPaths(fallback_icon_paths);
-    auto icon_theme_paths = QIcon::themeSearchPaths();
-    icon_theme_paths.append(QStringLiteral(":/icons"));
-    QIcon::setThemeSearchPaths(icon_theme_paths);
     qApp->installEventFilter(this);
     UpdateUITheme();
 
@@ -1725,8 +1721,7 @@ void MainWindow::InitializeWidgets() {
 
     // Setup Refresh Button
     refresh_button = new QPushButton();
-    refresh_button->setIcon(QIcon::fromTheme(QStringLiteral("view-refresh-symbolic"),
-                                             QIcon::fromTheme(QStringLiteral("view-refresh"))));
+    refresh_button->setIcon(QtCommon::Icons::Get(QStringLiteral("view-refresh")));
     refresh_button->setObjectName(QStringLiteral("RefreshButton"));
     refresh_button->setFocusPolicy(Qt::NoFocus);
     connect(refresh_button, &QPushButton::clicked, this, &MainWindow::OnGameListRefresh);
@@ -1919,6 +1914,9 @@ void MainWindow::RestoreUIState() {
         UISettings::values.show_perf_overlay.GetValue());
     if (perf_overlay)
         perf_overlay->setVisible(ui->action_Show_Performance_Overlay->isChecked());
+    ui->action_Show_Shader_Status_Overlay->setChecked(
+        UISettings::values.show_shader_status_overlay.GetValue());
+    UpdateShaderStatusOverlay();
     Debugger::ToggleConsole();
 }
 
@@ -2065,6 +2063,7 @@ void MainWindow::ConnectMenuEvents() {
     connect(ui->action_Customize_Home_Screen, &QAction::triggered, this,
             [this] { game_list->ShowCustomizePanel(true); });
     connect_menu(ui->action_Show_Performance_Overlay, &MainWindow::OnTogglePerfOverlay);
+    connect_menu(ui->action_Show_Shader_Status_Overlay, &MainWindow::UpdateShaderStatusOverlay);
 #ifdef HAS_RESHADE
     connect_menu(ui->action_Post_Processing_Shaders, &MainWindow::OnPostProcessingShaders);
 #else
@@ -2838,6 +2837,12 @@ bool MainWindow::OnShutdownBegin() {
         perf_overlay->hide();
         perf_overlay->deleteLater();
         perf_overlay = nullptr;
+    }
+
+    if (shader_status_overlay) {
+        shader_status_overlay->SetStatus({});
+        shader_status_overlay->deleteLater();
+        shader_status_overlay = nullptr;
     }
 
     QtCommon::system->SetShuttingDown(true);
@@ -3860,6 +3865,7 @@ bool MainWindow::ConfirmShutdownGame() {
 void MainWindow::OnLoadComplete() {
     loading_screen->OnLoadComplete();
 
+    shader_status_overlay = new ShaderStatusOverlay(render_window);
     perf_overlay = new PerformanceOverlay(*QtCommon::system, this, render_window);
     perf_overlay->SetOptionsProvider([] {
         PerfOverlayOptions options;
@@ -4791,6 +4797,19 @@ void MainWindow::OnToggleStatusBar() {
 void MainWindow::OnTogglePerfOverlay() {
     if (perf_overlay)
         perf_overlay->setVisible(ui->action_Show_Performance_Overlay->isChecked());
+    UpdateShaderStatusOverlay();
+}
+
+void MainWindow::UpdateShaderStatusOverlay() {
+    if (!shader_status_overlay) {
+        return;
+    }
+    if (ui->action_Show_Shader_Status_Overlay->isChecked() && !shader_building_label->isHidden()) {
+        shader_status_overlay->SetStatus(shader_building_label->text(),
+                                        perf_overlay ? perf_overlay->VisibleGeometry() : QRect{});
+    } else {
+        shader_status_overlay->SetStatus({});
+    }
 }
 
 #ifdef HAS_RESHADE
@@ -5702,6 +5721,7 @@ void MainWindow::UpdateStatusBar() {
     } else {
         shader_building_label->setVisible(false);
     }
+    UpdateShaderStatusOverlay();
 
     const auto res_info = Settings::values.resolution_info;
     const auto res_scale = res_info.up_factor;
@@ -5850,6 +5870,8 @@ void MainWindow::UpdateUISettings() {
     UISettings::values.show_filter_bar = ui->action_Show_Filter_Bar->isChecked();
     UISettings::values.show_status_bar = ui->action_Show_Status_Bar->isChecked();
     UISettings::values.show_perf_overlay = ui->action_Show_Performance_Overlay->isChecked();
+    UISettings::values.show_shader_status_overlay =
+        ui->action_Show_Shader_Status_Overlay->isChecked();
 
     UISettings::values.first_start = false;
 
@@ -6445,13 +6467,9 @@ void MainWindow::UpdateUITheme() {
 #endif
     const auto palette = qApp->palette();
     const auto window = palette.color(QPalette::Window);
-    const bool dark = qGray(window.rgb()) < qGray(palette.color(QPalette::WindowText).rgb());
     const bool dark_check_ink = qGray(palette.color(QPalette::HighlightedText).rgb()) < 128;
     const bool window_color_changed = theme_window_color != window;
     theme_window_color = window;
-    QIcon::setFallbackThemeName(dark ? QStringLiteral("default_dark")
-                                     : QStringLiteral("default_dark"));
-
     QFile stylesheet(QStringLiteral(":/appearance/widgets.qss"));
     if (stylesheet.open(QFile::ReadOnly)) {
         auto rules = QString::fromUtf8(stylesheet.readAll());
@@ -6527,8 +6545,10 @@ void MainWindow::UpdateUITheme() {
     }
 
 #ifdef _WIN32
+    const bool titlebar_dark =
+        qGray(window.rgb()) < qGray(palette.color(QPalette::WindowText).rgb());
     RemoveTitlebarFilter();
-    ApplyGlobalDarkTitlebar(dark);
+    ApplyGlobalDarkTitlebar(titlebar_dark);
 #endif
 }
 

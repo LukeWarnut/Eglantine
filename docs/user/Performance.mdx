@@ -7,6 +7,10 @@ sidebar_label: Performance
 
 Performance depends on the game, graphics driver, CPU, GPU, and settings. Start with the current release and the defaults; experimental switches are not guaranteed improvements.
 
+On the home screen, clicking a game opens its details immediately; double-clicking starts it. Game details and customization panels slide over the game list while opening or closing. In wider windows, an open panel is docked beside the list. Grid cards recenter as the available width changes and animate when the number of columns changes.
+
+Refreshing the library rescans configured game directories and content. In grid view, games fade in as they are found, and cards move into their sorted positions after the scan. The carousel updates once the scan finishes and returns to the previously centered game when it is still present. Refresh time depends on the number of files and storage speed.
+
 ## First-run stutter and caches
 
 The emulator and graphics driver compile shaders and pipelines as a game uses them. The first time an effect appears, compilation can cause a pause or uneven frame time. Later visits may be smoother when the persistent shader and pipeline caches are enabled. A game update, emulator update, driver change, or cleared cache can make compilation happen again.
@@ -34,6 +38,17 @@ The **UI** configuration page has a **Performance Overlay** section. Its **Items
 Temperatures appear where the system reports them. On Linux, the CPU package temperature comes from hwmon or thermal zones, and the GPU temperature from NVIDIA's NVML driver or the AMD GPU's hwmon interface. On Windows, NVIDIA GPU temperatures come from NVML; there is no dependable CPU temperature source outside vendor tools. macOS exposes neither through a supported interface. The panel omits readings that are unavailable.
 
 **Position** selects the corner the panel starts in: top left, top right, bottom left, or bottom right. Dragging the panel moves it elsewhere for that session; choosing another position, or starting the next game, puts it back in the selected corner.
+
+## Shader status overlay
+
+**View > Show Shader Status Overlay** shows the status bar's shader compilation count in the
+bottom-right corner of the game while shaders are building. The badge disappears when compilation
+finishes and works with the status bar hidden. The toggle is off by default and is saved between
+sessions. If the performance overlay occupies the same corner, the shader badge moves above it
+when there is room.
+
+Hover over either overlay to make it nearly transparent and see the game underneath. Moving the
+pointer away restores the overlay's normal appearance.
 
 ## Performance tab and NX2 switches
 

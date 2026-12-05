@@ -29,6 +29,8 @@ The Qt app binary is `eglantine`; the CLI build is `eden-cli`. The server accept
 | `EDEN_NX2_FRAME_DUMP=<dir>` | Arms a Vulkan frame dump at startup. |
 | `EDEN_NX2_FRAME_DUMP_AT=<seconds>\|<frame>f\|file` | Selects when the startup dump runs; defaults to 60 seconds. `file` waits for `<dir>/capture.now`, checked every 30 presented frames. |
 | `EDEN_NX2_FRAME_DUMP_SAMPLED=1` | Includes sampled textures, bound uniform/storage buffers, and compute dispatch group counts in the startup dump. |
+| `EDEN_NX_FS_TRACE_MATCH=<substring>` | Logs up to 512 reads of files in an `.nx` archive whose filenames contain the substring. Each entry gives the file size, offset, requested bytes after end-of-file clamping, and returned bytes. |
+| `EDEN_FS_TRACE_READ_SIZE=<bytes>` | Logs up to 128 `IStorage` reads of this request size and up to 64 short reads of any size. Matching entries include a SHA-256 of the bytes returned by the storage backend before the IPC reply. Works with both NX and NUP. |
 | `EDEN_NX2_REJECT_HASH=<key-or-hash>,...` | Rejects native shader programs at startup by native program key or shader hash. |
 | `EDEN_NX2_DMA_FALLBACK_TRACE=1` | Logs pitch-to-block-linear DMA fallback reads and texture readback batches taking at least 10 ms, including copy sizes, image formats and GPU wait times. Intended for diagnostic runs; logs can contain guest addresses and add overhead. |
 | `EDEN_NX2_READBACK_SPLIT_TRACE=1` | Adds a GPU wait immediately before each texture readback batch, reporting its duration separately from the copy wait and logging a few host call stacks on Linux. This changes submission timing and can slow the game; use only for diagnosis. |
@@ -67,6 +69,16 @@ effect on VTX-HLE.
 
 ## Shader probes
 
+On NVIDIA's proprietary Vulkan driver, the emulated GPU path automatically uses
+caller-owned global-load results for the *Ocarina of Time* foliage compute program
+`394cb954427f6336`. This fixes the black Forest Temple fern on a normal launch.
+
+Set `EDEN_NX2_GLOBAL_LOAD_OUT_PARAM=1` before launch to try non-inlined global-memory
+load helpers with caller-owned output variables in task and mesh shaders. The experiment
+covers Vulkan descriptor-backed loads and VTX-HLE raw-memory loads, including task and
+mesh shaders running through the compute fallback. Leave the variable unset for the
+existing inlining workaround. Leave `EDEN_NX2_LEAN_SSBO` unset for a controlled comparison.
+
 Two environment variables change how one native program is translated, so its values show up in a frame dump. Both are for the emulated GPU path and change what the game draws; leave them unset for normal play.
 
 - `EDEN_NX2_FS_PROBE=<native key>[:<band px>]` makes that fragment program write `|generic N|.xyz` to render target 0 instead of its colour. Each horizontal band of `<band px>` rows (default 120, in render-target pixels) shows one generic input, in ascending order, and the last band repeats to the bottom. The log names the band order (`EDEN_NX2_FS_PROBE <key>: ... band0=generic2 ...`). Read the values from the pass's `.raw.zst` in a `capture_frame` dump, not from the screen: the screen is tone-mapped.
@@ -95,6 +107,16 @@ python3 -I tools/nx2/frame_dump_index.py <dump-directory>
 ```
 
 Inspect the first pass whose output is wrong, then examine its shaders and related entries.
+
+For an Emulated GPU draw that may have been dropped before the Vulkan capture, launch with
+`EDEN_NX2_DIAG_DIR` set to a diagnostics directory and `EDEN_NX2_DIAG_DRAW_INTAKE=1`.
+Create an empty file named `draw-list` in that directory while the scene is presenting.
+The next capture writes `draw-intake-<n>.tsv` alongside `draw-list-<n>.tsv`. The two
+tables share sequence numbers so you can put Maxwell intake and Vulkan outcomes in order.
+The intake records shader addresses, render-enable state, and geometry arguments for direct
+and indirect draws. A `rasterizer` outcome means the draw passed the CPU render-enable check.
+Conditional rendering on the host can still suppress it. The intake file is capped at
+8,192 rows and ends with the number of records dropped.
 
 :::note[Backend and counters]
 Frame dumps and `read_gpu_memory` require Vulkan. `capture_frame`, `reject_shaders`, and GPU-memory reads are handled at the Vulkan frame drain point. `status` FPS and injected input progress count Switch 2 presented frames, not elapsed wall-clock frames.
