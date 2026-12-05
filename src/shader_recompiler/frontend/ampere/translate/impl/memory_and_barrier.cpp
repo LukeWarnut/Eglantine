@@ -219,12 +219,14 @@ void TranslatorVisitor::ATOMG(const Instruction& insn) {
     const u32 opcode = insn.Bits(0, 12);
     const u32 dest = insn.Bits(16, 8);
     const u64 offset = static_cast<u64>(static_cast<s64>(SignExtend24(insn.Bits(40, 24))));
+    // 0x9a8 with a register address is [Ra.64+URZ] (Mesa NAK).
+    const bool uniform_address = opcode == 0x9a8U && insn.Bits(24, 8) == 255U;
     const IR::U64 base =
-        opcode == 0x9a8U ? PackU64Ur(insn.Bits(64, 6)) : PackU64Gpr(insn.Bits(24, 8));
+        uniform_address ? PackU64Ur(insn.Bits(64, 6)) : PackU64Gpr(insn.Bits(24, 8));
     const IR::U64 address = AddSignedOffset64(ir, base, offset);
     const IR::U32 data = R(insn.Bits(32, 8));
     IR::U32 result;
-    switch (opcode == 0x9a8U ? 0U : insn.Bits(87, 4)) {
+    switch (uniform_address ? 0U : insn.Bits(87, 4)) {
     case 0: result = ir.GlobalAtomicIAdd(address, data); break;
     case 1: result = ir.GlobalAtomicIMin(address, data, false); break;
     case 2: result = ir.GlobalAtomicIMax(address, data, false); break;
@@ -439,13 +441,19 @@ void TranslatorVisitor::LDGSTS(const Instruction& insn, bool load_global) {
 
 void TranslatorVisitor::LDL_STL(const Instruction& insn) {
     const u32 opcode = insn.Bits(0, 12);
-    const bool store = opcode == 0x387U;
+    const bool store = opcode != 0x983U;
     const u32 size = insn.Bits(73, 3);
     const auto [bit_size, is_signed] = SharedLocalBitSize(size);
     const u32 ra = insn.Bits(24, 8);
     const u32 raw_off = insn.Bits(40, 24);
+    const u32 ureg = insn.Bits(91, 1) != 0U ? insn.Bits(store ? 64 : 32, 6) : 63U;
 
-    const IR::U32 offset = ra == 255U ? ir.Imm32(raw_off) : AddByteOffset32(ir, R(ra), raw_off);
+    IR::U32 offset = ra == 255U && ureg == 63U ? ir.Imm32(raw_off)
+                     : ra == 255U             ? AddByteOffset32(ir, UR(ureg), raw_off)
+                                              : AddByteOffset32(ir, R(ra), raw_off);
+    if (ra != 255U && ureg != 63U) {
+        offset = ir.IAdd(offset, UR(ureg));
+    }
     const IR::U32 word_offset = offset.IsImmediate()
                                     ? ir.Imm32(offset.U32() / 4U)
                                     : IR::U32{ir.ShiftRightArithmetic(offset, ir.Imm32(2U))};

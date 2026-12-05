@@ -40,6 +40,36 @@ void EmitConstantLoad(IR::IREmitter& ir, const IR::U32& cbuf_idx, const IR::U32&
     }
 }
 
+template <typename WriteWordFn>
+void EmitBindlessLoad(IR::IREmitter& ir, const IR::U64& address, u32 width,
+                      WriteWordFn&& write_word) {
+    switch (width) {
+    case 0:
+        write_word(0U, ir.LoadGlobalU8(address));
+        break;
+    case 1:
+        write_word(0U, ir.LoadGlobalS8(address));
+        break;
+    case 2:
+        write_word(0U, ir.LoadGlobalU16(address));
+        break;
+    case 3:
+        write_word(0U, ir.LoadGlobalS16(address));
+        break;
+    case 4:
+        write_word(0U, ir.LoadGlobal32(address));
+        break;
+    case 5: {
+        const IR::Value vector{ir.LoadGlobal64(address)};
+        write_word(0U, IR::U32{ir.CompositeExtract(vector, 0)});
+        write_word(1U, IR::U32{ir.CompositeExtract(vector, 1)});
+        break;
+    }
+    default:
+        throw NotImplementedException("Ampere bindless constant load width {}", width);
+    }
+}
+
 [[nodiscard]] IR::U32 ReadSpecialRegister(IR::IREmitter& ir, u32 special) {
     switch (special) {
     case 0: // SR_LANEID
@@ -132,6 +162,15 @@ void TranslatorVisitor::LDC(const Instruction& insn) {
     const u32 dest = insn.Bits(16, 8);
     const u32 width = insn.Bits(73, 3);
     const u32 mode = insn.Bits(78, 2);
+    if (insn.Bits(0, 12) == 0x582U) { // cx[URh][Ra + imm]
+        const u32 index_reg = insn.Bits(64, 8);
+        const IR::U64 address = BindlessCbufAddress(
+            insn.Bits(24, 6), insn.Bits(38, 16),
+            index_reg == 255U ? std::nullopt : std::optional<IR::U32>{R(index_reg)});
+        EmitBindlessLoad(ir, address, width,
+                         [&](u32 component, const IR::U32& value) { R(dest + component, value); });
+        return;
+    }
     const u32 bank = CbufBank(insn);
     const IR::U32 imm_bank{ir.Imm32(bank)};
     const u32 base = ConstantOffset(insn);
@@ -154,6 +193,11 @@ void TranslatorVisitor::ULDC(const Instruction& insn) {
     const u32 opcode = insn.Bits(0, 12);
     const u32 dest = insn.Bits(16, 8);
     const u32 width = insn.Bits(73, 3);
+    if (opcode == 0xab9U && insn.Bits(91, 1)) { // cx[URh][imm]
+        EmitBindlessLoad(ir, BindlessCbufAddress(insn.Bits(24, 6), insn.Bits(38, 16)), width,
+                         [&](u32 component, const IR::U32& value) { UR(dest + component, value); });
+        return;
+    }
     const u32 raw_offset = ConstantOffset(insn);
     const u32 bank = CbufBank(insn);
     const IR::U32 index{ir.Imm32(bank)};

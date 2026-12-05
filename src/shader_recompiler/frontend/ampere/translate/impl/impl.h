@@ -50,6 +50,7 @@ public:
     void SHF(const Instruction& insn);
     void SGXT(const Instruction& insn);
     void PRMT(const Instruction& insn);
+    void BMSK(const Instruction& insn);
     void FLO(const Instruction& insn);
     void POPC(const Instruction& insn);
     void BREV(const Instruction& insn);
@@ -141,6 +142,11 @@ public:
     void SetActiveGuard(std::optional<IR::U1> guard) noexcept {
         active_guard = std::move(guard);
     }
+    /// The bindless handle register of the current instruction's cx[] operand (IsBindlessAluCbuf),
+    /// which is translated as its c[0] form.
+    void SetBindlessCbuf(std::optional<u32> handle) noexcept {
+        bindless_cbuf = handle;
+    }
     [[nodiscard]] IR::U1 EvalGuard(const Instruction& insn);
 
     IR::IREmitter ir;
@@ -178,6 +184,8 @@ private:
     [[nodiscard]] IR::U32 ReadCbuf32(const Instruction& insn);
     [[nodiscard]] IR::U32 AluSourceU32(const Instruction& insn, u32 which);
     [[nodiscard]] IR::F32 ReadCbufF32(const Instruction& insn);
+    [[nodiscard]] IR::U64 BindlessCbufAddress(u32 handle, u32 offset,
+                                              std::optional<IR::U32> index = std::nullopt);
     [[nodiscard]] IR::F32 AluSourceF32(const Instruction& insn, u32 which);
 
     struct HalfOperand {
@@ -193,6 +201,7 @@ private:
     [[nodiscard]] IR::U64 GlobalAddress(const Instruction& insn, bool is_uniform_opcode,
                                         u32 ureg_bit, bool is_descriptor);
     [[nodiscard]] IR::Value TextureDescriptorHandle(u32 binding, u32 word_offset);
+    [[nodiscard]] IR::Value SurfaceHandle(const Instruction& insn);
 
     std::span<const Instruction> code;
     const LoweringOptions& options;
@@ -200,6 +209,7 @@ private:
     u32& required_texture_buffer;
     const std::vector<u8>* branch_targets{};
     std::optional<IR::U1> active_guard;
+    std::optional<u32> bindless_cbuf;
 };
 
 } // namespace Shader::Ampere

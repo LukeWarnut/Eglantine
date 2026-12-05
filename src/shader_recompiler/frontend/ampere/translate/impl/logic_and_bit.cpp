@@ -71,12 +71,8 @@ void TranslatorVisitor::SHF(const Instruction& insn) {
     };
 
     const bool wrap = insn.Bits(75, 1) != 0;
-    if (opcode == 0x419 || opcode == 0x499) {
-        const IR::U32 shift = read_reg(insn.Bits(64, 8));
-        write_reg(dest, SafeShiftLeft32(ir, ir.Imm32(insn.words[1]), shift, wrap));
-        return;
-    }
-
+    // 0x419/0x499 take the high word as an immediate and the shift from Rc.
+    const bool imm_high = opcode == 0x419 || opcode == 0x499;
     const bool is_imm = opcode == 0x819 || opcode == 0x899;
     const u32 low_reg = insn.Bits(24, 8);
     const u32 high_reg = insn.Bits(64, 8);
@@ -84,39 +80,68 @@ void TranslatorVisitor::SHF(const Instruction& insn) {
     const bool high_result = insn.Bits(80, 1) != 0;
     const u32 data_type = insn.Bits(73, 2); // 1=U64, 2=S64, 3=U32
     const bool is_signed = data_type == 2U;
+    const bool low_zero = low_reg == zero_reg;
+    const bool high_zero = imm_high ? insn.words[1] == 0U : high_reg == zero_reg;
 
     const IR::U32 low_val = read_reg(low_reg);
-    const IR::U32 high_val = read_reg(high_reg);
+    const IR::U32 high_val = imm_high ? ir.Imm32(insn.words[1]) : read_reg(high_reg);
     const IR::U32 shift = is_imm            ? ir.Imm32(insn.words[1])
+                          : imm_high        ? read_reg(high_reg)
                           : opcode == 0xa19 ? ReadCbuf32(insn)
                           : opcode == 0xc19 ? UR(insn.Bits(32, 8))
                                             : read_reg(insn.Bits(32, 8));
 
     // Fast 32-bit single-word paths when the unused half is RZ/URZ
-    if (data_type == 3U && !high_result && high_reg == zero_reg) {
+    if (data_type == 3U && !high_result && high_zero) {
         write_reg(dest, right ? SafeShiftRight32(ir, low_val, shift, false, wrap)
                               : SafeShiftLeft32(ir, low_val, shift, wrap));
         return;
     }
-    if ((data_type == 3U || is_signed) && high_result && right && low_reg == zero_reg) {
+    if ((data_type == 3U || is_signed) && high_result && right && low_zero) {
         write_reg(dest, SafeShiftRight32(ir, high_val, shift, is_signed, wrap));
         return;
     }
-    if (!high_result && right && high_reg == zero_reg) {
+    if (data_type == 3U && high_result && !right && low_zero) {
+        write_reg(dest, SafeShiftLeft32(ir, high_val, shift, wrap));
+        return;
+    }
+    if (!high_result && right && high_zero) {
         write_reg(dest, SafeShiftRight32(ir, low_val, shift, false, wrap));
+        return;
+    }
+    const bool is_u32 = data_type == 3U;
+    if (!high_result && !right) {
+        // The low word of a left funnel shift takes no bits from the high word. Kept 32-bit so
+        // texture handles indexed this way (NVK: push index << 2) stay computable per draw.
+        const IR::U32 amount = wrap && !is_u32 ? ir.BitwiseAnd(shift, ir.Imm32(63U)) : shift;
+        write_reg(dest, SafeShiftLeft32(ir, low_val, amount, wrap && is_u32));
         return;
     }
 
     // General 64-bit funnel shift over (high:low)
     const IR::U64 packed = ir.PackUint2x32(ir.CompositeConstruct(low_val, high_val));
-    const IR::U32 max_shift = data_type == 3U ? ir.Imm32(32U) : ir.Imm32(63U);
-    const IR::U32 safe_shift =
-        wrap ? ir.BitwiseAnd(shift, ir.ISub(max_shift, ir.Imm32(1U))) : ir.UMin(shift, max_shift);
+    const IR::U32 safe_shift = wrap ? ir.BitwiseAnd(shift, ir.Imm32(is_u32 ? 31U : 63U))
+                                    : ir.UMin(shift, ir.Imm32(is_u32 ? 32U : 63U));
     const IR::U64 shifted = !right      ? ir.ShiftLeftLogical(packed, safe_shift)
                             : is_signed ? ir.ShiftRightArithmetic(packed, safe_shift)
                                         : ir.ShiftRightLogical(packed, safe_shift);
     const IR::Value unpacked = ir.UnpackUint2x32(shifted);
     write_reg(dest, IR::U32{ir.CompositeExtract(unpacked, high_result ? 1U : 0U)});
+}
+
+void TranslatorVisitor::BMSK(const Instruction& insn) {
+    const IR::U32 position = R(insn.Bits(24, 8));
+    const IR::U32 width = AluSourceU32(insn, 1);
+    const IR::U32 ones = ir.Imm32(0xffffffffU);
+    if (insn.Bits(75, 1) != 0U) {
+        // .W wraps position and width to 0-31.
+        const IR::U32 field = ir.BitwiseNot(SafeShiftLeft32(ir, ones, width, true));
+        R(insn.Bits(16, 8), SafeShiftLeft32(ir, field, position, true));
+        return;
+    }
+    // Clamp: a width of 32 or more fills every bit, a position of 32 or more gives zero.
+    const IR::U32 field = ir.BitwiseNot(SafeShiftLeft32(ir, ones, width, false));
+    R(insn.Bits(16, 8), SafeShiftLeft32(ir, field, position, false));
 }
 
 void TranslatorVisitor::SGXT(const Instruction& insn) {

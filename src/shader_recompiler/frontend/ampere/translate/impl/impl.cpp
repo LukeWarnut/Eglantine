@@ -134,7 +134,28 @@ IR::U32 TranslatorVisitor::MeshDriverOffset(u32 bank, u32 offset) {
     return IR::U32{ir.Select(indirect, relative, direct)};
 }
 
+IR::U64 TranslatorVisitor::BindlessCbufAddress(u32 handle, u32 offset,
+                                               std::optional<IR::U32> index) {
+    // An NVK cbuf handle holds the address >> 4 in bits 0-44 (the size above). The low word is
+    // built as handle << 4, the form the storage buffer pass binds from the handle's cbuf word.
+    const IR::U32 handle_lo = UR(handle);
+    IR::U32 lo = ir.ShiftLeftLogical(handle_lo, ir.Imm32(4U));
+    IR::U32 hi = ir.BitwiseOr(
+        ir.ShiftRightLogical(handle_lo, ir.Imm32(28U)),
+        ir.ShiftLeftLogical(ir.BitwiseAnd(UR(handle + 1U), ir.Imm32(0x1fffU)), ir.Imm32(4U)));
+    if (index) {
+        lo = ir.IAdd(lo, *index);
+        const IR::U1 carry = ir.GetCarryFromOp(lo);
+        hi = ir.IAdd(hi, IR::U32{ir.Select(carry, ir.Imm32(1U), ir.Imm32(0U))});
+    }
+    const IR::U64 base = ir.PackUint2x32(ir.CompositeConstruct(lo, hi));
+    return offset == 0U ? base : IR::U64{ir.IAdd(base, ir.Imm64(u64{offset}))};
+}
+
 IR::U32 TranslatorVisitor::ReadCbuf32(const Instruction& insn) {
+    if (bindless_cbuf) {
+        return ir.LoadGlobal32(BindlessCbufAddress(*bindless_cbuf, insn.Bits(38, 16)));
+    }
     const u32 bank = CbufBank(insn);
     const u32 offset = ConstantOffset(insn);
     if (insn.Bits(91, 1) || bank >= 18U || (offset % 4U) != 0U) {
@@ -171,6 +192,9 @@ IR::U32 TranslatorVisitor::AluSourceU32(const Instruction& insn, u32 which) {
 }
 
 IR::F32 TranslatorVisitor::ReadCbufF32(const Instruction& insn) {
+    if (bindless_cbuf) {
+        return ir.BitCast<IR::F32>(ReadCbuf32(insn));
+    }
     const u32 bank = CbufBank(insn);
     const u32 offset = ConstantOffset(insn);
     if (insn.Bits(91, 1) || bank >= 18U || (offset % 4U) != 0U) {

@@ -229,6 +229,14 @@ std::pair<IR::U1, IR::U1> TranslatorVisitor::EvalHalfCompare(const Instruction& 
 
 void TranslatorVisitor::F2F(const Instruction& insn) {
     const u32 dest = insn.Bits(16, 8);
+    if (insn.words[2] == 0x00101000U) {
+        // F2F.F32.F16: bit 60 selects the high half of the source register.
+        const IR::Value halves = ir.UnpackFloat2x16(R(insn.Bits(32, 8)));
+        const IR::F16 half{ir.CompositeExtract(halves, insn.Bits(60, 1))};
+        const IR::F32 widened{ir.FPConvert(32, half)};
+        F(dest, ir.FPAbsNeg(widened, insn.Bits(62, 1) != 0U, insn.Bits(63, 1) != 0U));
+        return;
+    }
     const IR::F32 src = IR::F32{ir.FPAbsNeg(F(insn.Bits(32, 8)), insn.Bits(62, 1) != 0U,
                                             insn.Bits(63, 1) != 0U)};
     const IR::FpControl control{
@@ -502,7 +510,7 @@ void TranslatorVisitor::FSWZADD(const Instruction& insn) {
     const IR::FpControl control{
         .no_contraction = false,
         .rounding = IR::FpRounding::DontCare,
-        .fmz_mode = IR::FmzMode::None,
+        .fmz_mode = insn.Bits(80, 1) != 0U ? IR::FmzMode::FTZ : IR::FmzMode::None,
     };
     F(dest, ir.FSwizzleAdd(F(insn.Bits(24, 8)), F(insn.Bits(64, 8)), ir.Imm32(ir_swizzle),
                            control));
@@ -573,9 +581,11 @@ void TranslatorVisitor::F2I(const Instruction& insn) {
     const u32 mode = insn.words[2] & ~(opcode == 0xd05U ? 0x08000000U : 0U);
     const bool half = opcode == 0x305U && (mode & ~0xc100U) == 0x00103000U;
     const bool small = mode == 0x00212800U;
-    const bool floor = (mode & ~0x10100U) == 0x00207000U;
-    const bool nearest = (mode & ~0x10100U) == 0x00203000U;
-    const bool round_up = (mode & ~0x10100U) == 0x0020b000U;
+    // NVN sets .NTZ (bit 77), Mesa NAK leaves it clear on the 32-bit forms.
+    const u32 rounded_mode = mode | 0x2000U;
+    const bool floor = (rounded_mode & ~0x10100U) == 0x00207000U;
+    const bool nearest = (rounded_mode & ~0x10100U) == 0x00203000U;
+    const bool round_up = (rounded_mode & ~0x10100U) == 0x0020b000U;
     const bool signed_byte = opcode == 0x305U && mode == 0x0021e100U;
     const bool short_trunc = opcode == 0x305U && (mode & ~0x100U) == 0x0021e800U;
     const bool unsigned_byte = opcode == 0x305U && (mode & ~0x10000U) == 0x0020e000U;
@@ -672,13 +682,20 @@ void TranslatorVisitor::F2I(const Instruction& insn) {
             result = IR::U32{ir.Select(ir.FPIsNan(op_a), ir.Imm32(0U), conv)};
         }
     }
+    // Without .NTZ a NaN converts to 0x80000000, signed or unsigned (measured on hardware).
+    if (insn.Bits(77, 1) == 0U && !half && !small && !signed_byte && !short_trunc &&
+        !unsigned_byte) {
+        result = IR::U32{ir.Select(ir.FPIsNan(op_a), ir.Imm32(0x80000000U), result)};
+    }
     R(dest, result);
 }
 
 void TranslatorVisitor::FRND(const Instruction& insn) {
     const u32 opcode = insn.Bits(0, 12);
     const u32 dest = insn.Bits(16, 8);
-    const IR::U32 raw = opcode == 0xb07U ? ReadCbuf32(insn) : R(insn.Bits(32, 8));
+    const IR::U32 raw = opcode == 0xb07U   ? ReadCbuf32(insn)
+                        : opcode == 0xd07U ? UR(insn.Bits(32, 8))
+                                           : R(insn.Bits(32, 8));
     const bool half = insn.Bits(75, 2) == 1U;
     const IR::F32 base =
         half ? IR::F32{ir.FPConvert(32, IR::F16{ir.CompositeExtract(ir.UnpackFloat2x16(raw), 0U)})}
@@ -700,10 +717,11 @@ void TranslatorVisitor::I2F(const Instruction& insn) {
     const bool is_signed = insn.Bits(74, 1) != 0U;
 
     const bool uniform = opcode == 0xd06U;
-    const IR::U32 raw = opcode == 0x906U ? ir.Imm32(insn.words[1])
-                        : uniform        ? UR(insn.Bits(32, 8))
-                                         : R(insn.Bits(32, 8));
-    if (opcode == 0x906U || (insn.words[2] & ~0xdc00U) == (uniform ? 0x08200000U : 0x00200000U)) {
+    const IR::U32 raw = opcode == 0x906U   ? ir.Imm32(insn.words[1])
+                        : opcode == 0xb06U ? ReadCbuf32(insn)
+                        : uniform          ? UR(insn.Bits(32, 8))
+                                           : R(insn.Bits(32, 8));
+    if (opcode == 0x906U || opcode == 0xb06U || (insn.words[2] & ~0xdc00U) == (uniform ? 0x08200000U : 0x00200000U)) {
         if (insn.Bits(75, 2) == 1U) {
             R(dest, ConvertI32ToF16Bits(ir, raw, is_signed, insn.Bits(78, 2)));
         } else

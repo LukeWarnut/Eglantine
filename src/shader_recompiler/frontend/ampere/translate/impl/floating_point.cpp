@@ -21,7 +21,8 @@ namespace {
     return enabled;
 }
 
-[[nodiscard]] IR::FpControl MakeFpControl(u32 rnd_bits, bool ftz, bool allow_contract) {
+[[nodiscard]] IR::FpControl MakeFpControl(u32 rnd_bits, bool ftz, bool allow_contract,
+                                          bool dnz = false) {
     IR::FpRounding rounding = IR::FpRounding::RN;
     switch (rnd_bits & 3U) {
     case 0U:
@@ -41,8 +42,13 @@ namespace {
     return IR::FpControl{
         .no_contraction = no_contract,
         .rounding = rounding,
-        .fmz_mode = ftz ? IR::FmzMode::FTZ : IR::FmzMode::None,
+        .fmz_mode = dnz ? IR::FmzMode::FMZ : (ftz ? IR::FmzMode::FTZ : IR::FmzMode::None),
     };
+}
+
+[[nodiscard]] IR::U1 AnyZero(IR::IREmitter& ir, const IR::F32& a, const IR::F32& b) {
+    const IR::F32 zero = ir.Imm32(0.0f);
+    return ir.LogicalOr(ir.FPEqual(a, zero), ir.FPEqual(b, zero));
 }
 
 } // Anonymous namespace
@@ -52,9 +58,15 @@ void TranslatorVisitor::FFMA(const Instruction& insn) {
     const IR::F32 a = AluSourceF32(insn, 0U);
     const IR::F32 b = AluSourceF32(insn, 1U);
     const IR::F32 c = AluSourceF32(insn, 2U);
-    const IR::FpControl control = MakeFpControl(insn.Bits(78, 2), insn.Bits(80, 1) != 0U, true);
+    const bool dnz = insn.Bits(76, 1) != 0U;
+    const IR::FpControl control =
+        MakeFpControl(insn.Bits(78, 2), insn.Bits(80, 1) != 0U, true, dnz);
 
     IR::F32 result = ir.FPFma(a, b, c, control);
+    if (dnz) {
+        // .DNZ (Mesa NAK): anything times zero is zero, even NaN and infinity.
+        result = IR::F32{ir.Select(AnyZero(ir, a, b), c, result)};
+    }
     if (insn.Bits(77, 1) != 0U) {
         result = ir.FPSaturate(result);
     }
@@ -74,8 +86,13 @@ void TranslatorVisitor::FMUL(const Instruction& insn) {
         a = ir.FPMul(a, ir.Imm32(ScaleFactors[scale]));
     }
 
-    const IR::FpControl control = MakeFpControl(insn.Bits(78, 2), insn.Bits(80, 1) != 0U, true);
+    const bool dnz = insn.Bits(76, 1) != 0U;
+    const IR::FpControl control =
+        MakeFpControl(insn.Bits(78, 2), insn.Bits(80, 1) != 0U, true, dnz);
     IR::F32 result = ir.FPMul(a, b, control);
+    if (dnz) {
+        result = IR::F32{ir.Select(AnyZero(ir, a, b), ir.Imm32(0.0f), result)};
+    }
     if (insn.Bits(77, 1) != 0U) {
         result = ir.FPSaturate(result);
     }

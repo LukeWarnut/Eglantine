@@ -242,14 +242,12 @@ TEST_CASE("Logged Pokopia SHF clamps instead of wrapping through production tran
             }
         }
     }
-    for (const u32 bit : {8U, 12U, 17U, 27U}) {
+    // Bit 76 (direction) and Ra (the funnel's low word) are valid: Mesa NAK uses both.
+    for (const u32 bit : {8U, 17U, 27U}) {
         auto invalid = LoggedShifts[0];
         invalid.words[2] ^= 1U << bit;
         CHECK_FALSE(static_cast<bool>(AnalyzeProgram(std::array{invalid, Exit})));
     }
-    auto invalid = LoggedShifts[0];
-    invalid.words[0] &= ~0xff000000U;
-    CHECK_FALSE(static_cast<bool>(AnalyzeProgram(std::array{invalid, Exit})));
 }
 
 TEST_CASE("TXD high-register coordinates and destinations validate natively",

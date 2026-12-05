@@ -48,6 +48,35 @@ constexpr u32 PackedRootTableBank = 17;
     return insn.Bits(38, 16) + table_offset;
 }
 
+/// cx[URh][offset] as an ALU operand (bit 91, Mesa NAK on NVK): URh:URh+1 (bits 32-37) is a
+/// bindless constant buffer handle. Validators and translators see the instruction as reading
+/// c[0][offset] (WithoutBindlessCbuf); the translator reads the word through the handle.
+[[nodiscard]] constexpr bool IsBindlessAluCbuf(const Instruction& insn) noexcept {
+    const u32 opcode = insn.Bits(0, 12);
+    const u32 form = insn.Bits(9, 3);
+    // IMAD.WIDE's 64-bit constant (0x625) is read from the bank directly.
+    if (!insn.Bits(91, 1) || (form != 3U && form != 5U) || opcode == 0x625U) {
+        return false;
+    }
+    switch (opcode & 0x1ffU) {
+    case 0x002: case 0x007: case 0x009: case 0x00a: case 0x00b: case 0x00c: case 0x010:
+    case 0x011: case 0x012: case 0x013: case 0x017: case 0x019: case 0x020: case 0x021:
+    case 0x023: case 0x024: case 0x025: case 0x026: case 0x028: case 0x029: case 0x02a:
+    case 0x02b: case 0x105: case 0x106: case 0x107: case 0x108: case 0x109:
+        break;
+    default:
+        return false;
+    }
+    const u32 handle = insn.Bits(32, 6);
+    return handle < 62U && !(handle & 1U) && !insn.Bits(54, 5) && insn.Bits(38, 16) % 4U == 0U;
+}
+
+[[nodiscard]] constexpr Instruction WithoutBindlessCbuf(Instruction insn) noexcept {
+    insn.words[1] &= ~0x3fU;
+    insn.words[2] &= ~0x08000000U;
+    return insn;
+}
+
 enum class TessellationStage : u8 { None, Control, Evaluation };
 
 struct LoweringOptions {

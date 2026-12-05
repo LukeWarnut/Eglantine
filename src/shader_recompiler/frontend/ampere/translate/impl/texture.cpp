@@ -361,7 +361,7 @@ void TranslatorVisitor::TLD(const Instruction& insn) {
         constexpr std::array<u32, 8> CoordinateCount{1, 2, 3, 0, 0, 3, 0, 0};
         const u32 coordinates = CoordinateCount[dimension];
         const u32 count = coordinates + 1U;
-        const u32 in_a = (count + 1U) / 2U;
+        const u32 in_a = insn.Bits(60, 1) ? (count + 1U) / 2U : coordinates;
         const auto reg_at = [&](u32 i) -> u32 {
             return i < in_a ? source_a + i : source_b + (i - in_a);
         };
@@ -391,7 +391,30 @@ void TranslatorVisitor::TLD(const Instruction& insn) {
         const bool level = insn.Bits(87, 3) == 3U;
         const bool offsets = insn.Bits(76, 1) != 0U;
         const bool multisample = insn.Bits(78, 1) != 0U;
-        if (array && level) {
+        if (!insn.Bits(60, 1)) {
+            // Non-scalar (Mesa NAK): coordinates in Ra.. (layer first), then level, offsets or
+            // sample in Rb..
+            if (dimension == 0U) {
+                coords = R(source_a);
+            } else if (dimension == 1U) {
+                coords = ir.CompositeConstruct(R(source_a), R(source_a + 1U));
+            } else if (volume) {
+                coords = ir.CompositeConstruct(R(source_a), R(source_a + 1U), R(source_a + 2U));
+            } else {
+                coords = ir.CompositeConstruct(R(source_a + 1U), R(source_a + 2U),
+                                               read_array(source_a));
+            }
+            u32 extra = source_b;
+            if (level) {
+                lod_val = R(extra++);
+            }
+            if (offsets) {
+                offset = MakeSignedOffsetVector(ir, R(extra++), dimension, 4U, 4U);
+            }
+            if (multisample) {
+                ms = R(extra);
+            }
+        } else if (array && level) {
             coords = ir.CompositeConstruct(R(source_a + 1U), R(source_b), read_array(source_a));
             lod_val = R(source_b + 1U);
         } else if (array) {

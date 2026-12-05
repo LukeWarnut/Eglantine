@@ -33,7 +33,7 @@ void TranslateBlock(Environment& env, IR::Block* block, std::span<const Instruct
     if (((begin_offset - AmpereLocationBase) & 15U) == 8U) {
         const u32 index = (begin_offset - AmpereLocationBase) / static_cast<u32>(sizeof(Instruction));
         if (index < code.size()) {
-            if (code[index].Bits(0, 12) == 0x381U) {
+            if (code[index].Bits(0, 12) == 0x381U || code[index].Bits(0, 12) == 0x981U) {
                 const u32 size = code[index].Bits(73, 3), dest = code[index].Bits(16, 8);
                 const u32 count = size == 6U ? 4U : size == 5U ? 2U : 1U;
                 if (dest != 255U)
@@ -71,20 +71,23 @@ void TranslateBlock(Environment& env, IR::Block* block, std::span<const Instruct
                 }
             }
         }
-        const Instruction& insn = code[index];
+        const bool bindless_cbuf = IsBindlessAluCbuf(code[index]);
+        const Instruction insn = bindless_cbuf ? WithoutBindlessCbuf(code[index]) : code[index];
         const u32 pred_bits = insn.Bits(12, 4);
         if (pred_bits == 15U) {
             continue; // @!PT: never executes
         }
+        visitor.SetBindlessCbuf(bindless_cbuf ? std::optional<u32>{code[index].Bits(32, 6)}
+                                              : std::nullopt);
         if (pred_bits != 7U && CanIfConvertPredicated(insn)) {
             visitor.SetActiveGuard(visitor.EvalGuard(insn));
         }
         const u32 opcode = insn.Bits(0, 12);
         switch (opcode) {
         // Control flow handled cleanly by Ampere::Flow::CFG
-        case 0x947: case 0x944: case 0x950: case 0x949: case 0x958: case 0x95b:
+        case 0x947: case 0x547: case 0x944: case 0x950: case 0x949: case 0x958: case 0x95b:
         // Reconvergence / NOP / geometry exit no-ops
-        case 0x918: case 0x945: case 0x941: case 0x942: case 0x948: case 0x348:
+        case 0x918: case 0x355: case 0x945: case 0x941: case 0x942: case 0x948: case 0x348:
         case 0xf55: case 0xf56: case 0x357: case 0x957:
             break;
         case 0x94d: case 0x95c:
@@ -98,7 +101,7 @@ void TranslateBlock(Environment& env, IR::Block* block, std::span<const Instruct
         case 0x882: case 0xc82:
             visitor.UMOV(insn);
             break;
-        case 0xb82:
+        case 0xb82: case 0x582:
             visitor.LDC(insn);
             break;
         case 0xab9: case 0xabb:
@@ -157,6 +160,9 @@ void TranslateBlock(Environment& env, IR::Block* block, std::span<const Instruct
             break;
         case 0x816: case 0x896:
             visitor.PRMT(insn);
+            break;
+        case 0x21b:
+            visitor.BMSK(insn);
             break;
         case 0x300: case 0xd00: case 0x2bd:
             visitor.FLO(insn);
@@ -273,10 +279,10 @@ void TranslateBlock(Environment& env, IR::Block* block, std::span<const Instruct
         case 0x305: case 0xb05: case 0xd05:
             visitor.F2I(insn);
             break;
-        case 0x307: case 0xb07:
+        case 0x307: case 0xb07: case 0xd07:
             visitor.FRND(insn);
             break;
-        case 0x306: case 0xd06: case 0x906:
+        case 0x306: case 0xb06: case 0xd06: case 0x906:
             visitor.I2F(insn);
             break;
         case 0x245: case 0x845: case 0xa45: case 0xc45:
@@ -320,7 +326,7 @@ void TranslateBlock(Environment& env, IR::Block* block, std::span<const Instruct
             visitor.LDGSTS(insn, load_global);
             break;
         }
-        case 0x387: case 0x983:
+        case 0x387: case 0x983: case 0x987:
             visitor.LDL_STL(insn);
             break;
         case 0x91a:
@@ -369,19 +375,19 @@ void TranslateBlock(Environment& env, IR::Block* block, std::span<const Instruct
             break;
 
         // Surface and warp operations (Tier 2)
-        case 0xb97:
+        case 0xb97: case 0x998:
             visitor.SULD(insn);
             break;
         case 0xb9d:
             visitor.SUST_D(insn);
             break;
-        case 0xb9b:
+        case 0xb9b: case 0x99c:
             visitor.SUST(insn);
             break;
-        case 0x593:
+        case 0x593: case 0x394:
             visitor.SUATOM(insn);
             break;
-        case 0x59f:
+        case 0x59f: case 0x3a0:
             visitor.SURED(insn);
             break;
         case 0x589: case 0x989: case 0xf89:
