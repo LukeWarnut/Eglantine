@@ -153,6 +153,35 @@ FileType AppLoader_NRO::IdentifyType(const FileSys::VirtualFile& nro_file) {
     return FileType::Error;
 }
 
+u32 AppLoader_NRO::ReadOuncePlatform(const FileSys::VirtualFile& nro_file) {
+    NroHeader nro_header{};
+    if (nro_file == nullptr || nro_file->ReadObject(&nro_header) != sizeof(NroHeader) ||
+        nro_header.magic != Common::MakeMagic('N', 'R', 'O', '0')) {
+        return 0;
+    }
+    // libounce's crt0 ends MOD0 with libnx's 12-byte LNY blocks and then its own OUN0 block:
+    // magic, platform, version.
+    constexpr u32 OunceMagic = Common::MakeMagic('O', 'U', 'N', '0');
+    constexpr u32 LnyMagic = Common::MakeMagic('L', 'N', 'Y', '\0');
+    constexpr std::size_t BlockSize = 12;
+    constexpr std::size_t SearchEnd = 0x1000;
+    const std::size_t mod_offset = nro_header.module_header_offset;
+    for (std::size_t offset = mod_offset + sizeof(ModHeader); offset + BlockSize <= SearchEnd;
+         offset += BlockSize) {
+        std::array<u32_le, 3> block{};
+        if (nro_file->ReadObject(&block, offset) != sizeof(block)) {
+            return 0;
+        }
+        if (block[0] == OunceMagic) {
+            return block[1];
+        }
+        if ((block[0] & 0x00FFFFFF) != LnyMagic) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
 bool AppLoader_NRO::IsHomebrew() {
     // Read NSO header
     NroHeader nro_header{};

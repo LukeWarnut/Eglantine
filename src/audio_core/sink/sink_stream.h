@@ -256,8 +256,19 @@ protected:
     std::string name{};
 
 private:
+    /// Pushes samples behind any still waiting in overflow_samples; what the ring has no room
+    /// for waits there.
+    void PushSamples(std::span<const s16> samples);
+    /// Moves waiting overflow_samples into the ring as it frees up.
+    void RefillFromOverflow();
+
     /// Ring buffer of the samples waiting to be played or consumed
     Common::RingBuffer<s16, 0x10000> samples_buffer;
+    /// Samples of buffers larger than the ring (a homebrew audout buffer can hold a whole
+    /// sound, 1.9 s for Spider's hint), from overflow_read on. Guarded by overflow_mutex.
+    std::vector<s16> overflow_samples;
+    std::size_t overflow_read{};
+    std::mutex overflow_mutex;
     /// Audio buffers queued and waiting to play
     Common::SPSCQueue<SinkBuffer, 0x10000> queue;
     /// The currently-playing audio buffer

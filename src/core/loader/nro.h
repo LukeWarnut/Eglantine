@@ -39,6 +39,10 @@ public:
      */
     static FileType IdentifyType(const FileSys::VirtualFile& nro_file);
 
+    /// The platform in the record libounce's startup code puts after MOD0 (NroOunceInfo): 1 for
+    /// a Switch 1 build, 2 for Switch 2. 0 when there is none, as for a libnx program.
+    static u32 ReadOuncePlatform(const FileSys::VirtualFile& nro_file);
+
     bool IsHomebrew();
 
     FileType GetFileType() const override {

@@ -90,6 +90,10 @@ bool IsBootableGameContainer(FileSys::VirtualFile file, FileType type = FileType
 bool IsSwitch2Program(FileSys::VirtualFile file, u64 program_id = 0,
                       std::size_t program_index = 0);
 
+/// Whether the file is an NRO built with libounce for Switch 2 (hbmenu, its ports). It is not a
+/// Switch 2 program in IsSwitch2Program's sense, but its runtime counts ticks at 31.25 MHz.
+bool IsSwitch2Homebrew(FileSys::VirtualFile file);
+
 /**
  * Guess the type of a bootable file from its name
  * @param name String name of bootable file

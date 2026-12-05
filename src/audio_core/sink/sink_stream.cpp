@@ -63,7 +63,7 @@ void SinkStream::AppendBuffer(SinkBuffer& buffer, std::span<s16> samples) {
         }
 
         queue.EmplaceWait(buffer);
-        samples_buffer.Push(samples.subspan(0, samples.size() / system_channels * device_channels));
+        PushSamples(samples.subspan(0, samples.size() / system_channels * device_channels));
     } else if (system_channels < device_channels) {
         std::vector<s16> new_samples(samples.size() / system_channels * device_channels);
         for (u32 r_offs = 0, w_offs = 0; r_offs < samples.size(); r_offs += system_channels, w_offs += device_channels)
@@ -71,7 +71,7 @@ void SinkStream::AppendBuffer(SinkBuffer& buffer, std::span<s16> samples) {
                 new_samples[w_offs + channel] = s16(std::clamp(s32(f32(samples[r_offs + channel]) * volume), min, max));
 
         queue.EmplaceWait(buffer);
-        samples_buffer.Push(new_samples);
+        PushSamples(new_samples);
     } else {
         if (volume != 1.0f) {
             for (u32 i = 0; i < samples.size(); ++i)
@@ -79,10 +79,33 @@ void SinkStream::AppendBuffer(SinkBuffer& buffer, std::span<s16> samples) {
         }
 
         queue.EmplaceWait(buffer);
-        samples_buffer.Push(samples);
+        PushSamples(samples);
     }
 
     ++queued_buffers;
+}
+
+void SinkStream::PushSamples(std::span<const s16> samples) {
+    std::scoped_lock lk{overflow_mutex};
+    if (overflow_read == overflow_samples.size()) {
+        overflow_samples.clear();
+        overflow_read = 0;
+        samples = samples.subspan(samples_buffer.Push(samples));
+    }
+    overflow_samples.insert(overflow_samples.end(), samples.begin(), samples.end());
+}
+
+void SinkStream::RefillFromOverflow() {
+    std::scoped_lock lk{overflow_mutex};
+    if (overflow_read == overflow_samples.size()) {
+        return;
+    }
+    overflow_read += samples_buffer.Push(overflow_samples.data() + overflow_read,
+                                         overflow_samples.size() - overflow_read);
+    if (overflow_read == overflow_samples.size()) {
+        overflow_samples.clear();
+        overflow_read = 0;
+    }
 }
 
 std::vector<s16> SinkStream::PopSamples(u64 num_samples) {
@@ -113,7 +136,12 @@ std::vector<s16> SinkStream::ReleaseBuffer(u64 num_samples) {
 void SinkStream::ClearQueue() {
     std::scoped_lock lk{release_mutex};
 
-    samples_buffer.Pop();
+    {
+        std::scoped_lock overflow_lk{overflow_mutex};
+        overflow_samples.clear();
+        overflow_read = 0;
+        samples_buffer.Pop();
+    }
     SinkBuffer tmp;
     while (queue.TryPop(tmp));
 
@@ -207,6 +235,8 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
         return;
     }
 
+    RefillFromOverflow();
+
     while (frames_written < num_frames) {
         if (playing_buffer.consumed || playing_buffer.frames == 0) {
             std::unique_lock lk{release_mutex};
@@ -226,7 +256,12 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
 
         const size_t frames_available = std::min<u64>(playing_buffer.frames - playing_buffer.frames_played, num_frames - frames_written);
 
-        samples_buffer.Pop(&output_buffer[frames_written * frame_size], frames_available * frame_size);
+        // A short pop would leave the backend's previous callback in the buffer, which loops
+        // as a buzz: play silence for samples that never arrived.
+        s16* const out = &output_buffer[frames_written * frame_size];
+        const size_t wanted = frames_available * frame_size;
+        const size_t popped = samples_buffer.Pop(out, wanted);
+        std::fill(out + popped, out + wanted, s16{0});
 
         frames_written += frames_available;
         actual_frames_written += frames_available;

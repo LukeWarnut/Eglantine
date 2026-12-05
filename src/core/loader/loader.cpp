@@ -262,6 +262,10 @@ bool IsSwitch2Program(FileSys::VirtualFile file, u64 program_id, std::size_t pro
            metadata.IsSwitch2();
 }
 
+bool IsSwitch2Homebrew(FileSys::VirtualFile file) {
+    return AppLoader_NRO::ReadOuncePlatform(file) == 2;
+}
+
 FileType GuessFromFilename(const std::string& name) {
     if (name == "main")
         return FileType::DeconstructedRomDirectory;

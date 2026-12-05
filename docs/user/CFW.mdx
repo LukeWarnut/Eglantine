@@ -24,6 +24,15 @@ eglantine -hlaunch
 `-hlaunch` is a Qt frontend shortcut, not an `eden-cli` option. It opens the `hbl.nsp` at the path above; it does not emulate Fusée Gelée or boot Atmosphere's low-level firmware.
 :::
 
+## Switch 2 homebrew
+
+An NRO built with libounce for Switch 2, such as the Switch 2 hbmenu, carries a record
+after its MOD0 header that names its platform. When the emulator boots such an NRO, the
+guest's system counter runs at 31.25 MHz, the Switch 2 rate that libounce uses to convert
+ticks to time. Other NROs, including those built with libnx, get the Switch 1 rate of
+19.2 MHz. An NRO that the menu chain loads runs in the menu's process and keeps the menu's
+rate. To test another rate, set `EDEN_NX2_CNTFRQ=<Hz>`.
+
 ## Caveats
 
 - Atmosphere's HLE service compatibility is partial. An application that does not work is not necessarily evidence of an emulator bug; it may use an unimplemented or incompatible feature.

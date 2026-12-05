@@ -392,13 +392,20 @@ struct System::Impl {
         // The Switch 2 counter runs at 31.25 MHz and its SDK converts ticks with that constant
         // (nn::os::GetSystemTickFrequency, TickManager::ConvertToTimeSpan/ConvertToTick). At 19.2 MHz
         // every tick-based time in the game was off by 1.63x: elapsed times read short and a frame
-        // deadline in ticks waited ~27 ms. EDEN_NX2_CNTFRQ=<Hz> overrides it (A/B tests).
+        // deadline in ticks waited ~27 ms. libounce homebrew converts with 32 ns per tick too
+        // (Spider ran at 48 fps: its 60 fps sleep was sized from a short elapsed time); an NRO
+        // the menu chain loads runs in the same process, at the menu's frequency, as on hardware.
+        // EDEN_NX2_CNTFRQ=<Hz> overrides it (A/B tests).
         static const u64 forced_cntfrq = [] {
             const char* value = std::getenv("EDEN_NX2_CNTFRQ");
             return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ULL;
         }();
+        const bool switch2_counter =
+            switch2_program ||
+            (virtual_filesystem != nullptr &&
+             Loader::IsSwitch2Homebrew(GetGameFileFromPath(virtual_filesystem, filepath)));
         const u64 cntfrq = forced_cntfrq != 0 ? forced_cntfrq
-                           : switch2_program  ? Common::WallClock::Switch2CNTFRQ
+                           : switch2_counter  ? Common::WallClock::Switch2CNTFRQ
                                               : Common::WallClock::CNTFRQ;
         Common::g_wall_clock.SetGuestCNTFRQ(cntfrq);
         LOG_INFO(Core, "Guest counter frequency: {} Hz", cntfrq);

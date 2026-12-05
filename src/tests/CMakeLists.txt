@@ -9,6 +9,8 @@
 
 add_executable(tests
     audio_core/opus_mailbox.cpp
+    audio_core/sink_stream_overflow.cpp
+    core/nro_ounce_platform.cpp
     core/nx2_frame_interval.cpp
     video_core/upload_batch.cpp
     video_core/texture_handle_root_table.cpp
