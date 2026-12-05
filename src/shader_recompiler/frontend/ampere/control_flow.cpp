@@ -1158,6 +1158,15 @@ struct AmpereBranchTableInfo {
             return fail("native predicate combination");
         }
         return valid_alu_form();
+    case 0xb04: // F2F.F16.F32 of a constant buffer word (Chromium NX, NAK)
+        if (insn.words[2] != 0x00200800U || insn.Bits(24, 8) || insn.Bits(59, 3) ||
+            (insn.words[3] & 0xc00001ffU)) {
+            return fail("native constant buffer float conversion mode");
+        }
+        if (!ValidCbuf(insn)) {
+            return fail("native constant buffer address");
+        }
+        return true;
     case 0x304: // F2F.F16.F32, F2F.F32.F16
         if (insn.words[2] == 0x00101000U && insn.Bits(24, 8) == 0U &&
             (insn.words[1] & ~0xd00000ffU) == 0U) {
@@ -1805,8 +1814,8 @@ struct AmpereBranchTableInfo {
             const u32 extras = u32{level} + u32{offsets} + u32{multisample};
             if ((dimension != 0U && dimension != 1U && !array && !volume) || mask == 0U ||
                 (flags76 & ~5U) || insn.Bits(81, 3) != 7U || (insn.Bits(87, 3) != 1U && !level) ||
-                (multisample && (dimension != 1U || level || offsets)) || insn.Bits(59, 1) ||
-                insn.Bits(40, 14) > 0x1fffU || binding >= 18U || dest == 255U ||
+                (multisample && ((dimension != 1U && !array) || level || offsets)) ||
+                insn.Bits(59, 1) || insn.Bits(40, 14) > 0x1fffU || binding >= 18U || dest == 255U ||
                 source_a == 255U || source_a + coordinates > 255U ||
                 (extras && (source_b == 255U || source_b + extras > 255U)) ||
                 (!f16 && (mask & (mask - 1U)) && ((dest & 1U) || dest >= 254U)) ||
@@ -2320,7 +2329,7 @@ bool IsDirectTier2Opcode(u32 opcode) noexcept {
     case 0x20a: case 0x80a: case 0xa0a: case 0xc0a:                                     // FSET
     case 0x20b: case 0x80b: case 0xa0b: case 0xc0b:                                     // FSETP
     // FP16 ALU, scalar/packed conversions, and swizzled FP add
-    case 0x304:                                                                         // F2F
+    case 0x304: case 0xb04:                                                             // F2F
     case 0x23e:
     case 0xa3e:
     case 0xc3e:                                                                         // F2FP
@@ -2423,7 +2432,7 @@ bool CanIfConvertPredicated(const Instruction& insn) noexcept {
     case 0x208: case 0x808: case 0xa08:
     case 0x20a: case 0x80a: case 0xa0a: case 0xc0a:
     case 0x20b: case 0x80b: case 0xa0b: case 0xc0b:
-    case 0x304:
+    case 0x304: case 0xb04:
     case 0x23e:
     case 0xa3e:
     case 0xc3e:

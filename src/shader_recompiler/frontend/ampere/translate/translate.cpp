@@ -238,7 +238,7 @@ void TranslateBlock(Environment& env, IR::Block* block, std::span<const Instruct
             break;
 
         // FP16 ALU, scalar/packed conversions, and swizzled FP add
-        case 0x304:
+        case 0x304: case 0xb04:
             visitor.F2F(insn);
             break;
         case 0x23e:

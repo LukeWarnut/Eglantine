@@ -237,8 +237,8 @@ void TranslatorVisitor::F2F(const Instruction& insn) {
         F(dest, ir.FPAbsNeg(widened, insn.Bits(62, 1) != 0U, insn.Bits(63, 1) != 0U));
         return;
     }
-    const IR::F32 src = IR::F32{ir.FPAbsNeg(F(insn.Bits(32, 8)), insn.Bits(62, 1) != 0U,
-                                            insn.Bits(63, 1) != 0U)};
+    const IR::F32 base = insn.Bits(0, 12) == 0xb04U ? ReadCbufF32(insn) : F(insn.Bits(32, 8));
+    const IR::F32 src = IR::F32{ir.FPAbsNeg(base, insn.Bits(62, 1) != 0U, insn.Bits(63, 1) != 0U)};
     const IR::FpControl control{
         .no_contraction = false,
         .rounding = IR::FpRounding::RN,
