@@ -177,10 +177,11 @@ void TranslatorVisitor::TEX(const Instruction& insn) {
     const bool has_lod = lod == 2U || lod == 3U || lod == 6U || lod == 7U;
     const u32 count = coordinates + handle_slot + (has_lod ? 1U : 0U) + (offsets ? 1U : 0U) +
                       (depth_compare ? 1U : 0U);
-    const u32 in_a = opcode == 0x361U && !insn.Bits(60, 1) ? coordinates
-                     : count <= 4U                         ? (count + 1U) / 2U
-                     : opcode == 0x361U                    ? coordinates
-                                                           : 4U;
+    // Bit 60 clear (non-scalar): Ra holds the coordinates, Rb the handle and the rest.
+    const u32 in_a = !insn.Bits(60, 1)  ? coordinates
+                     : count <= 4U      ? (count + 1U) / 2U
+                     : opcode == 0x361U ? coordinates
+                                        : 4U;
     const auto reg_at = [&](u32 i) -> u32 {
         if (i < in_a) {
             return source_a == 255U ? 255U : source_a + i;
@@ -272,7 +273,8 @@ void TranslatorVisitor::TLD4(const Instruction& insn, u32 index) {
 
     const u32 coordinates = array ? 3U : 2U;
     const u32 meta = (offset_mode == 1U ? 1U : offset_mode == 2U ? 2U : 0U) + (depth ? 1U : 0U);
-    const u32 in_a = meta != 0U ? coordinates : (coordinates + 1U) / 2U;
+    const u32 in_a =
+        meta != 0U || !insn.Bits(60, 1) ? coordinates : (coordinates + 1U) / 2U;
     const auto coord_reg_at = [&](u32 i) -> u32 {
         if (i < in_a) {
             return source_a == 255U ? 255U : source_a + i;

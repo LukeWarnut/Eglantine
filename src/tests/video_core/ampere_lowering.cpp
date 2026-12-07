@@ -606,6 +606,35 @@ TEST_CASE("Ampere FSWZADD.NDV and TEX.NDV translate cleanly", "[video_core][ampe
     CHECK(CountOpcode(tex, Shader::IR::Opcode::ImageSampleImplicitLod) == 1);
 }
 
+TEST_CASE("Ampere non-scalar TEX reads every coordinate from Ra", "[video_core][ampere]") {
+    // Mesa nouveau codegen (Chrono Trigger NX2): TEX R0, R2, R0, RZ, 0x8, 2D with bit 60 clear.
+    // u and v are R0 and R1; Rb is RZ, so the scalar split would sample at v = 0.
+    constexpr u32 u = 0x3e800000; // 0.25f
+    constexpr u32 v = 0x3f400000; // 0.75f
+    IrPools pools;
+    const auto program = TranslateDirect(
+        pools, std::array{Instruction{{0x00007802, u, 0x00000f00, Sched}},
+                          Instruction{{0x00017802, v, 0x00000f00, Sched}},
+                          Instruction{{0x00007b60, 0x23c008ff, 0x001e0f02, 0x000e0200}},
+                          Stg(0), EXIT});
+    std::vector<u32> coords;
+    for (const auto* block : program.blocks) {
+        for (const auto& inst : block->Instructions()) {
+            if (inst.GetOpcode() != Shader::IR::Opcode::ImageSampleImplicitLod) {
+                continue;
+            }
+            const auto vec = inst.Arg(1).Resolve();
+            REQUIRE(!vec.IsImmediate());
+            for (size_t i = 0; i < vec.InstRecursive()->NumArgs(); ++i) {
+                const auto arg = vec.InstRecursive()->Arg(i).Resolve();
+                REQUIRE(arg.IsImmediate());
+                coords.push_back(arg.U32());
+            }
+        }
+    }
+    CHECK(coords == std::vector<u32>{u, v});
+}
+
 TEST_CASE("Ampere MOV with a one-lane quad mask writes only that lane", "[video_core][ampere]") {
     const std::array<Instruction, 6> code{{
         PTR0,

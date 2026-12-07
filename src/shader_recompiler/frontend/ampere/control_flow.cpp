@@ -1701,10 +1701,10 @@ struct AmpereBranchTableInfo {
         const u32 count =
             coordinates + handle_slot + (has_lod ? 1U : 0U) + (offsets ? 1U : 0U) +
             (depth_compare ? 1U : 0U);
-        const u32 in_a = opcode == 0x361 && !insn.Bits(60, 1) ? coordinates
-                         : count <= 4U                        ? (count + 1U) / 2U
-                         : opcode == 0x361                    ? coordinates
-                                                              : 4U;
+        const u32 in_a = !insn.Bits(60, 1)  ? coordinates
+                         : count <= 4U      ? (count + 1U) / 2U
+                         : opcode == 0x361  ? coordinates
+                                            : 4U;
         if ((source_a != 255U && source_a + in_a > 255U) ||
             (count > in_a && source_b != 255U && source_b + (count - in_a) > 255U)) {
             return fail("native texture mode or descriptor binding");
@@ -1764,7 +1764,7 @@ struct AmpereBranchTableInfo {
         const u32 coordinates = array ? 3U : 2U;
         const u32 meta = (offset_mode == 1U ? 1U : offset_mode == 2U ? 2U : 0U) +
                          (depth ? 1U : 0U);
-        const u32 in_a = meta ? coordinates : (coordinates + 1U) / 2U;
+        const u32 in_a = meta || !insn.Bits(60, 1) ? coordinates : (coordinates + 1U) / 2U;
         const u32 in_b = meta ? meta : coordinates - in_a;
         if ((source_a != 255U && source_a + in_a > 255U) ||
             (source_b != 255U && source_b + in_b > 255U)) {
