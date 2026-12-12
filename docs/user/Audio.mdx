@@ -59,7 +59,17 @@ audio error.
 An audio-out buffer can be larger than the output stream's sample ring (65,536
 samples, about 0.68 s of stereo). Homebrew that submits a whole sound as one buffer
 does this. The samples that do not fit wait outside the ring and play in order as it
-drains. If the stream runs short anyway, the missing samples play as silence.
+drains.
+## Playback during short stalls
+
+Switch 2 sound mixer playback collects up to four 5 ms chunks before starting.
+This adds 15 ms after the first chunk at the regular audio schedule and gives
+playback some room to absorb brief delays in game audio production.
+
+If the output runs out of game audio, Cubeb and SDL3 use recent samples to cover
+the gap and fade to silence over 30 ms. Playback blends back into fresh audio as
+soon as it arrives. This can soften brief crackles during frame stalls. Longer
+stalls become silent until the game supplies more audio.
 
 ## Troubleshooting
 

@@ -17,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <span>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -107,7 +108,7 @@ bool StoresGlobalMemory(const GraphicsRequest& request) noexcept {
     return false;
 }
 
-bool PipelineBase::QueriesMatch(const TextureOracle& oracle) const {
+static bool TextureQueriesMatch(std::span<const TextureQuery> queries, const TextureOracle& oracle) {
     for (const TextureQuery& query : queries) {
         const TextureInfo now = oracle.Query(query.stage, query.record);
         if (now.type != query.info.type || now.format != query.info.format ||
@@ -116,6 +117,10 @@ bool PipelineBase::QueriesMatch(const TextureOracle& oracle) const {
         }
     }
     return true;
+}
+
+bool PipelineBase::QueriesMatch(const TextureOracle& oracle) const {
+    return TextureQueriesMatch(queries, oracle);
 }
 
 namespace {
@@ -601,7 +606,7 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
         prepare_workers.reset(new Common::ThreadWorker(prepare_threads, "NvnProgramPrepare", {},
                                                        Common::ThreadPlacement::Background));
         if (device.IsExtGraphicsPipelineLibrarySupported()) {
-            library_cache = std::make_unique<GraphicsPipelineLibraryCache>(device);
+            library_cache = std::make_shared<GraphicsPipelineLibraryCache>(device);
             gpl_dynamic_fixed = device.IsExtExtendedDynamicStateSupported() &&
                                 device.IsExtExtendedDynamicState2Supported();
             constexpr size_t optimize_threads = 1;
@@ -688,7 +693,7 @@ void PipelineCache::Impl::ClearShaders() {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
     });
     auto fresh_libraries =
-        library_cache ? std::make_unique<GraphicsPipelineLibraryCache>(device) : nullptr;
+        library_cache ? std::make_shared<GraphicsPipelineLibraryCache>(device) : nullptr;
     const auto before = Stats();
     {
         std::scoped_lock lock{pipeline_mutex};
@@ -1213,6 +1218,34 @@ void PipelineCache::Impl::WaitPending(const std::shared_ptr<PendingKey>& pending
     pending->cv.wait(lock, [&] { return pending->outstanding.load() == 0; });
 }
 
+bool PipelineCache::Impl::LoadMatchingSavedRecipe(std::shared_ptr<PendingKey>& pending,
+                                                 const TextureOracle& oracle) {
+    if (!pending) {
+        return false;
+    }
+    std::vector<std::shared_ptr<PendingKey::SavedRecipe>> recipes;
+    {
+        std::scoped_lock lock{pipeline_mutex};
+        if (pending->saved_recipes.empty()) {
+            return false;
+        }
+        recipes = pending->saved_recipes;
+    }
+    // Probe the live oracle and build without the registry lock. A different variant
+    // of the same base key cannot make this request ready.
+    const auto group = std::move(pending);
+    for (const auto& recipe : recipes) {
+        if (TextureQueriesMatch(recipe->queries, oracle)) {
+            const auto start = std::chrono::steady_clock::now();
+            if (!RunSavedRecipe(*recipe, group)) {
+                NoteWait(start);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 bool PipelineCache::Impl::WaitLoaderQueued() {
     if (!loader.joinable()) {
         return false;
@@ -1281,26 +1314,12 @@ void PipelineCache::Impl::AsyncDone() {
     async_cv.notify_all();
 }
 
-template <typename Map, typename Key>
-void PipelineCache::Impl::ReleasePending(Map& map, const Key& key,
-                                         const std::shared_ptr<PendingKey>& pending) {
-    {
-        std::scoped_lock lock{pipeline_mutex};
-        if (--pending->outstanding == 0) {
-            map.erase(key);
-        }
-    }
-    {
-        std::scoped_lock lock{pending->mutex};
-    }
-    pending->cv.notify_all();
-}
-
 void PipelineCache::Impl::RunAsyncGraphics(AsyncGraphicsJob& job) {
     std::shared_ptr<GraphicsPipeline> pipeline;
     if (!stopping.load()) {
         try {
-            pipeline = CompileGraphics(job.request, job.key, job.had_variants, job.speculative);
+            pipeline = CompileGraphics(job.request, job.key, job.had_variants, job.speculative,
+                                       job.guest_state.get());
         } catch (const std::exception& e) {
             ++stat_failures;
             NoteRow(fmt::format("pipeline: async compile failed: {}", FirstLine(e.what())));
@@ -1319,16 +1338,7 @@ void PipelineCache::Impl::RunAsyncGraphics(AsyncGraphicsJob& job) {
     AsyncDone();
 }
 
-std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const GraphicsRequest& source,
-    bool* not_ready, u64& key_hash, const std::function<void(u64)>& look_ahead,
-    std::optional<u64> prefetch_skip) {
-    if (not_ready != nullptr) {
-        *not_ready = false;
-    }
-    // The state words carry guest garbage in the bits no field covers: key on the canonical form
-    // (the same form the disk records hold) and create the pipeline from it. In Dynamic mode that
-    // form holds the vertex type classes instead of the vertex layout.
-    GraphicsRequest request = source;
+void PipelineCache::Impl::SetGraphicsKeyState(GraphicsRequest& request) {
     MakeKeyState(request.state, vertex_input_mode, must_emulate_scaled_formats);
     if (options.dedup_dynamic_state) {
         if (vertex_input_mode == VertexInputMode::Dynamic &&
@@ -1351,6 +1361,19 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
                               request.stages[STAGE_TESS_EVAL].hash != 0;
         StripDynamicKeyState(request.state, dynamic_caps, has_tess);
     }
+}
+
+std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const GraphicsRequest& source,
+    bool* not_ready, u64& key_hash, const std::function<void(u64)>& look_ahead,
+    std::optional<u64> prefetch_skip) {
+    if (not_ready != nullptr) {
+        *not_ready = false;
+    }
+    // The state words carry guest garbage in the bits no field covers: key on the canonical form
+    // (the same form the disk records hold) and create the pipeline from it. In Dynamic mode that
+    // form holds the vertex type classes instead of the vertex layout.
+    GraphicsRequest request = source;
+    SetGraphicsKeyState(request);
     const TextureOracle& oracle = request.oracle != nullptr ? *request.oracle : DEFAULT_ORACLE;
     GraphicsKey key;
     for (size_t i = 0; i < GRAPHICS_STAGE_COUNT; ++i) {
@@ -1383,7 +1406,7 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
     const bool async = prefetch || AsyncEnabled(not_ready);
     // Read before the search: once the preload has registered every cached key, a miss below is
     // not about to be delivered by it, so the key may be compiled instead of waited for.
-    const bool preload_registered = !async || loader_queued.load(std::memory_order_acquire);
+    const bool preload_registered = loader_queued.load(std::memory_order_acquire);
     std::shared_ptr<PendingKey> pending;
     std::shared_ptr<PendingKey> claim; ///< async: this lookup owns the compile of the key
     bool had_variants = false;
@@ -1461,13 +1484,18 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
                 return nullptr;
             }
             // An oracle that cannot be copied cannot be used by a worker: compile here.
-            auto result = CompileGraphics(request, key, had_variants);
+            auto result = CompileGraphics(request, key, had_variants, false, &source.state);
             if (result) {
                 NoteGraphicsUsed(*result);
             }
             return result;
         }
         auto job = std::make_shared<AsyncGraphicsJob>();
+        if (source.guest_targets && !prefetch && discovery_recording.load()) {
+            job->guest_targets = *source.guest_targets;
+            job->guest_state = std::make_unique<const GraphicsFixedState>(source.state);
+            job->request.guest_targets = &*job->guest_targets;
+        }
         job->request.state = request.state;
         job->request.targets = request.targets;
         for (u32 stage = 0; stage < GRAPHICS_STAGE_COUNT; ++stage) {
@@ -1508,11 +1536,28 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
         }
         return nullptr;
     }
-    // A miss while the loader is still registering the cached pipelines: wait for it, then
-    // look again (the key may be about to be delivered).
-    if (const auto wait_start = std::chrono::steady_clock::now(); WaitLoaderQueued()) {
-        NoteWait(wait_start);
+    const auto resolve_saved = [&]() -> std::shared_ptr<GraphicsPipeline> {
+        if (!LoadMatchingSavedRecipe(pending, oracle)) {
+            return nullptr;
+        }
+        auto hit = search();
+        pending.reset();
+        return hit;
+    };
+    if (auto hit = resolve_saved()) {
+        NoteGraphicsUsed(*hit);
+        return hit;
+    }
+    // Keys already registered can be built immediately. A remaining miss may still be indexed.
+    if (!preload_registered) {
+        if (const auto wait_start = std::chrono::steady_clock::now(); WaitLoaderQueued()) {
+            NoteWait(wait_start);
+        }
         if (auto hit = search()) {
+            NoteGraphicsUsed(*hit);
+            return hit;
+        }
+        if (auto hit = resolve_saved()) {
             NoteGraphicsUsed(*hit);
             return hit;
         }
@@ -1555,7 +1600,7 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
     if (!had_variants) {
         scan_ahead();
     }
-    auto result = CompileGraphics(request, key, had_variants);
+    auto result = CompileGraphics(request, key, had_variants, false, &source.state);
     if (!result && gpl) {
         // Not built again for every later draw of the key (the asynchronous path does the same).
         std::scoped_lock lock{pipeline_mutex};
@@ -1599,7 +1644,10 @@ void PipelineCache::Impl::LogRuntimeCompile(const GraphicsKey& key, bool had_var
 }
 
 std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
-    const GraphicsRequest& request, const GraphicsKey& key, bool had_variants, bool speculative) {
+    const GraphicsRequest& request, const GraphicsKey& key, bool had_variants, bool speculative,
+    const GraphicsFixedState* guest_state) {
+    ++live_recipe_compiles;
+    SCOPE_EXIT { --live_recipe_compiles; };
     const auto start = std::chrono::steady_clock::now();
     CompileFailureNote failure{*this, key.hash};
     if (AnyStageRejected(key.hashes)) {
@@ -1728,6 +1776,9 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
         record.push_constant_size = pipeline->push_constant_size;
         record.viewport_count = pipeline->viewport_count;
         PostGraphicsRecord(record);
+        if (guest_state && request.guest_targets && discovery_recording.load()) {
+            ObserveGraphics(request, *guest_state, stages);
+        }
         ++new_since_vk_write;
         MaybeWriteVkCache();
     }
@@ -1786,7 +1837,7 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::GetCompute(
         }
     }
     const bool async = prefetch || AsyncEnabled(not_ready);
-    const bool preload_registered = !async || loader_queued.load(std::memory_order_acquire);
+    const bool preload_registered = loader_queued.load(std::memory_order_acquire);
     std::shared_ptr<PendingKey> pending;
     std::shared_ptr<PendingKey> claim;
     bool had_variants = false;
@@ -1886,9 +1937,25 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::GetCompute(
         }
         return nullptr;
     }
-    if (const auto wait_start = std::chrono::steady_clock::now(); WaitLoaderQueued()) {
-        NoteWait(wait_start);
+    const auto resolve_saved = [&]() -> std::shared_ptr<ComputePipeline> {
+        if (!LoadMatchingSavedRecipe(pending, oracle)) {
+            return nullptr;
+        }
+        auto hit = search();
+        pending.reset();
+        return hit;
+    };
+    if (auto hit = resolve_saved()) {
+        return hit;
+    }
+    if (!preload_registered) {
+        if (const auto wait_start = std::chrono::steady_clock::now(); WaitLoaderQueued()) {
+            NoteWait(wait_start);
+        }
         if (auto hit = search()) {
+            return hit;
+        }
+        if (auto hit = resolve_saved()) {
             return hit;
         }
     }
@@ -1932,6 +1999,8 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::CompileCompute(const Compu
                                                                      const ComputeKey& key,
                                                                      bool had_variants,
                                                                      bool speculative) {
+    ++live_recipe_compiles;
+    SCOPE_EXIT { --live_recipe_compiles; };
     const auto start = std::chrono::steady_clock::now();
     CompileFailureNote failure{*this, LogBaseKey(key)};
     const u64 hashes[1]{request.program.hash};
@@ -1994,6 +2063,9 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::CompileCompute(const Compu
         record.shared_memory_size = key.shared_memory_size;
         record.compute_layout = translated.compute_layout;
         PostComputeRecord(record);
+        if (!speculative && discovery_recording.load()) {
+            ObserveCompute(request, translated);
+        }
         ++new_since_vk_write;
         MaybeWriteVkCache();
     }
@@ -2004,6 +2076,10 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::CompileCompute(const Compu
 // ================================================================================================
 // public wrappers
 // ================================================================================================
+
+bool PipelineCache::RecordsPortableDiscovery() const {
+    return impl->discovery_recording.load(std::memory_order_acquire);
+}
 
 PipelineCache::PipelineCache(const Device& device, PipelineCacheOptions options)
     : impl{std::make_unique<Impl>(device, std::move(options))} {}

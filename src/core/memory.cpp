@@ -1290,6 +1290,36 @@ u8* Memory::GetPointerSilent(Common::ProcessAddress vaddr) {
     return impl->GetPointerSilent(vaddr);
 }
 
+bool Memory::TryReadNormalPage(Common::ProcessAddress addr, void* dst, size_t size) const {
+    const u64 va = GetInteger(addr);
+    const auto* const table = impl->current_page_table;
+    if (!table || size == 0 || size > YUZU_PAGESIZE - (va & YUZU_PAGEMASK) ||
+        !AddressSpaceContains(*table, addr, size)) {
+        return false;
+    }
+    const auto& entry = table->entries[va >> YUZU_PAGEBITS];
+    const auto mapping = entry.Raw();
+    if (mapping.type != static_cast<u8>(Common::PageType::Memory) || mapping.marked ||
+        Common::PageTable::PageEntryData::ExtractBlock(mapping) ==
+            Common::PageTable::PageEntryData::INVALID_BLOCK_ID) {
+        return false;
+    }
+    const auto base = Common::PageTable::PageEntryData::ExtractPointer(mapping);
+    if (!base) {
+        return false;
+    }
+    const auto& buffer = impl->system.DeviceMemory().buffer;
+    const auto backing = reinterpret_cast<uintptr_t>(buffer.BackingBasePointer());
+    const auto address = base + va;
+    if (address < backing || size > buffer.BackingSize() ||
+        address - backing > buffer.BackingSize() - size) {
+        return false;
+    }
+    // The physical backing stays mapped for the lifetime of this process's device memory.
+    std::memcpy(dst, reinterpret_cast<const void*>(address), size);
+    return std::bit_cast<u64>(mapping) == std::bit_cast<u64>(entry.Raw());
+}
+
 const u8* Memory::GetPointer(Common::ProcessAddress vaddr) const {
     return impl->GetPointer(vaddr);
 }
@@ -1554,6 +1584,11 @@ bool PageTracker::AnyDirty(u64 id, u64 va, u64 size) {
 std::shared_ptr<const std::atomic<u64>> PageTracker::WriteEpoch(u64 id) {
     std::scoped_lock lk{impl.read_trap_mutex};
     return impl.page_tracker_state.WriteEpoch(id);
+}
+
+bool PageTracker::WatchWriteMask(u64 id, std::shared_ptr<std::atomic<u64>> mask, u64 bit) {
+    std::scoped_lock lk{impl.read_trap_mutex};
+    return impl.page_tracker_state.WatchWriteMask(id, std::move(mask), bit);
 }
 
 void PageTracker::SetAccessCallback(u64 id, AccessCallback callback) {

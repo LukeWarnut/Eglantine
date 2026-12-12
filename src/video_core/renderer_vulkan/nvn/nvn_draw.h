@@ -20,6 +20,7 @@
 #include <array>
 #include <bitset>
 #include <chrono>
+#include <cstddef>
 #include <map>
 #include <optional>
 #include <memory>
@@ -1239,7 +1240,6 @@ private:
     /// the pass formats): a draw whose state words are the ones of an earlier draw finds its
     /// pipeline without canonicalizing and hashing the key again.
     struct PipelineMemo {
-        u64 hash{};
         std::array<u64, GRAPHICS_STAGE_COUNT> programs{};
         GraphicsFixedState state{};
         RenderPassKey targets{};
@@ -1248,7 +1248,15 @@ private:
         u64 query_sub_seq{~u64{0}};
         u64 query_tex_epoch{~u64{0}};
     };
-    std::vector<PipelineMemo> pipeline_memo;
+    struct PipelineSet {
+        static constexpr size_t Ways = 4;
+        std::array<u64, Ways> tags{};
+        std::array<u64, Ways> used{};
+        std::array<PipelineMemo, Ways> entries;
+    };
+    std::vector<PipelineSet> pipeline_memo;
+    u64 memo_clock{};
+    void ResetPipelineCache(u64 generation);
     struct QueryCache {
         u64 sub_seq{~u64{0}};
         u64 tex_epoch{~u64{0}};
@@ -1366,7 +1374,7 @@ private:
     std::vector<VkDescriptorBufferInfo> scratch_buffers;
     std::vector<VkDescriptorImageInfo> scratch_images;
     std::vector<VkBufferView> scratch_views;
-    std::vector<DescriptorTemplateEntry> scratch_template_entries;
+    std::vector<std::byte> scratch_template_data;
     std::vector<MirrorUploadSpan> mirror_upload_scratch;
     bool scratch_template_ok{false};
     /// Texture buffers bound in the current submission: a view over an arena copy of the guest

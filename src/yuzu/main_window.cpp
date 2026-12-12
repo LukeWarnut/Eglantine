@@ -11,6 +11,7 @@
 #undef VMA_IMPLEMENTATION
 #endif
 
+#include <algorithm>
 #include <boost/algorithm/string/split.hpp>
 #include "common/driver_shader_cache.h"
 #include "common/fs/path_util.h"
@@ -396,9 +397,7 @@ const int MainWindow::max_recent_files_item;
 
 namespace {
 
-constexpr std::array<std::pair<u32, const char*>, 5> default_game_icon_sizes{
-    std::make_pair(0, QT_TRANSLATE_NOOP("MainWindow", "None")),
-    std::make_pair(32, QT_TRANSLATE_NOOP("MainWindow", "Small (32x32)")),
+constexpr std::array<std::pair<u32, const char*>, 3> default_game_icon_sizes{
     std::make_pair(64, QT_TRANSLATE_NOOP("MainWindow", "Standard (64x64)")),
     std::make_pair(128, QT_TRANSLATE_NOOP("MainWindow", "Large (128x128)")),
     std::make_pair(256, QT_TRANSLATE_NOOP("MainWindow", "Full Size (256x256)")),
@@ -467,6 +466,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     RestoreUIState();
 
     ConnectMenuEvents();
+    InitializeMenuIcons();
     ConnectWidgetEvents();
 
     QtCommon::SetupHID();
@@ -1157,7 +1157,7 @@ void MainWindow::SoftwareKeyboardShowNormal() {
         return;
     }
 
-    const auto& layout = render_window->GetFramebufferLayout();
+    const auto layout = render_window->GetFramebufferLayout();
 
     const auto x = layout.screen.left;
     const auto y = layout.screen.top;
@@ -1187,7 +1187,7 @@ void MainWindow::SoftwareKeyboardShowInline(
         return;
     }
 
-    const auto& layout = render_window->GetFramebufferLayout();
+    const auto layout = render_window->GetFramebufferLayout();
 
     const auto x =
         static_cast<int>(layout.screen.left + (0.5f * layout.screen.GetWidth() *
@@ -1282,7 +1282,7 @@ void MainWindow::WebBrowserOpenWebPage(const std::string& main_url,
             render_window->hide();
         }
 
-        const auto& layout = render_window->GetFramebufferLayout();
+        const auto layout = render_window->GetFramebufferLayout();
         const auto scale_ratio = devicePixelRatioF();
         web_applet->resize(layout.screen.GetWidth() / scale_ratio,
                            layout.screen.GetHeight() / scale_ratio);
@@ -1573,12 +1573,10 @@ void MainWindow::InitializeWidgets() {
         if (u32(aa_mode) > u32(Settings::EnumMetadata<Settings::AntiAliasing>::GetLast()))
             aa_mode = Settings::EnumMetadata<Settings::AntiAliasing>::GetFirst();
         Settings::values.anti_aliasing.SetValue(aa_mode);
-        aa_status_button->setChecked(true);
         UpdateAAText();
     });
-    UpdateAAText();
     aa_status_button->setCheckable(true);
-    aa_status_button->setChecked(true);
+    UpdateAAText();
     aa_status_button->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(aa_status_button, &QPushButton::customContextMenuRequested,
             [this](const QPoint& menu_location) {
@@ -1901,6 +1899,8 @@ void MainWindow::RestoreUIState() {
     ToggleWindowMode();
 
     ui->action_Fullscreen->setChecked(UISettings::values.fullscreen.GetValue());
+    ui->action_Fill_Display_In_Fullscreen->setChecked(
+        UISettings::values.fill_display_in_fullscreen.GetValue());
 
     ui->action_Enable_Overlay_Applet->setChecked(Settings::values.enable_overlay.GetValue());
 
@@ -2005,6 +2005,8 @@ void MainWindow::ConnectWidgetEvents() {
             [this] { multiplayer_state->UpdateGameList(game_list->GetModel()); });
     connect(game_list, &GameList::SaveConfig, this, &MainWindow::OnSaveConfig);
     connect(game_list, &GameList::GameListModeRequested, this, &MainWindow::SetGameListMode);
+    connect(game_list, &GameList::ShowGameNameToggleRequested, this,
+            &MainWindow::ToggleShowGameName);
     connect(game_list, &GameList::GameIconSizeRequested, this, &MainWindow::SetGameIconSize);
 
     connect(game_list, &GameList::OpenPerGameGeneralRequested, this,
@@ -2028,6 +2030,82 @@ void MainWindow::ConnectWidgetEvents() {
 
     connect(this, &MainWindow::UpdateThemedIcons, multiplayer_state,
             &MultiplayerState::UpdateThemedIcons);
+}
+
+void MainWindow::InitializeMenuIcons() {
+    // Checkable actions keep no icon: Fusion draws a checked action's icon in place of its
+    // check mark, which hides the state.
+    const std::initializer_list<std::pair<QAction*, const char*>> icons{
+        // File
+        {ui->action_Install_File_NAND, "hard-drive-download"},
+        {ui->action_Load_File, "file-input"},
+        {ui->action_Load_Folder, "folder-open"},
+        {ui->menu_recent_files->menuAction(), "history"},
+        {ui->action_Load_Amiibo, "nfc"},
+        {ui->menuOpen_Eden_Folders->menuAction(), "folders"},
+        {ui->action_Root_Data_Folder, "folder-root"},
+        {ui->action_NAND_Folder, "chip"},
+        {ui->action_SDMC_Folder, "sd_card"},
+        {ui->action_Mod_Folder, "folder-cog"},
+        {ui->action_Log_Folder, "scroll-text"},
+        {ui->action_Exit, "log-out"},
+        // Emulation
+        {ui->action_Pause, "pause"},
+        {ui->action_Stop, "square"},
+        {ui->action_Restart, "rotate-ccw"},
+        {ui->action_Configure, "settings"},
+        {ui->action_Configure_Current_Game, "sliders-vertical"},
+        // View
+        {ui->action_Customize_Home_Screen, "customize"},
+        {ui->action_Post_Processing_Shaders, "sparkles"},
+        {ui->menu_Reset_Window_Size->menuAction(), "scaling"},
+        {ui->menu_View_Debugging->menuAction(), "bug"},
+        {ui->menu_Game_List_Mode->menuAction(), "layout-list"},
+        {ui->menuGame_Icon_Size->menuAction(), "image"},
+        // Tools
+        {ui->action_Install_Keys, "key-round"},
+        {ui->menuInstall_Firmware->menuAction(), "microchip"},
+        {ui->action_Firmware_From_Folder, "folder"},
+        {ui->action_Firmware_From_ZIP, "file-archive"},
+        {ui->action_Verify_installed_contents, "shield-check"},
+        {ui->action_Data_Manager, "database"},
+        {ui->menu_cabinet_applet->menuAction(), "nfc"},
+        {ui->action_Launch_Cabinet_Nickname_Owner, "user-pen"},
+        {ui->action_Launch_Cabinet_Eraser, "user-trash"},
+        {ui->action_Launch_Cabinet_Restorer, "archive-restore"},
+        {ui->action_Launch_Cabinet_Formatter, "eraser"},
+        {ui->menu_Applets->menuAction(), "app-window"},
+        {ui->action_Launch_QLaunch, "house"},
+        {ui->action_Launch_MiiEdit, "smile"},
+        {ui->action_Launch_Controller, "gamepad-2"},
+        {ui->action_Launch_PhotoViewer, "images"},
+        {ui->menu_Create_Shortcuts->menuAction(), "link"},
+        {ui->action_Desktop, "monitor"},
+        {ui->action_Application_Menu, "layout-grid"},
+        {ui->action_Capture_Screenshot, "camera"},
+        {ui->menuTAS->menuAction(), "keyboard"},
+        {ui->action_TAS_Start, "play"},
+        {ui->action_TAS_Record, "circle-dot"},
+        {ui->action_TAS_Reset, "rotate-ccw"},
+        {ui->action_Configure_Tas, "settings"},
+        // Multiplayer
+        {ui->action_View_Lobby, "globe"},
+        {ui->action_Start_Room, "circle-plus"},
+        {ui->action_Connect_To_Room, "plug"},
+        {ui->action_Show_Room, "users"},
+        {ui->action_Leave_Room, "door-open"},
+        // Help
+        {ui->action_Open_Mods_Page, "puzzle"},
+        {ui->action_Open_UserHandbook, "book-open"},
+        {ui->action_Check_For_Updates, "circle-fading-arrow-up"},
+        {ui->action_Version_Manager, "layers"},
+        {ui->action_About, "info"},
+        {ui->action_Eden_Dependencies, "package"},
+        {ui->action_Restore_Previous_Version, "undo-2"},
+    };
+    for (const auto& [action, name] : icons) {
+        action->setIcon(QtCommon::Icons::Get(QString::fromLatin1(name)));
+    }
 }
 
 void MainWindow::ConnectMenuEvents() {
@@ -2057,6 +2135,12 @@ void MainWindow::ConnectMenuEvents() {
 
     // View
     connect_menu(ui->action_Fullscreen, &MainWindow::ToggleFullscreen);
+    connect_menu(ui->action_Fill_Display_In_Fullscreen, [this](bool fill) {
+        UISettings::values.fill_display_in_fullscreen = fill;
+        if (fullscreen_window) {
+            render_window->SetFramebufferFill(fill);
+        }
+    });
     connect_menu(ui->action_Single_Window_Mode, &MainWindow::ToggleWindowMode);
     connect_menu(ui->action_Show_Filter_Bar, &MainWindow::OnToggleFilterBar);
     connect_menu(ui->action_Show_Status_Bar, &MainWindow::OnToggleStatusBar);
@@ -2070,29 +2154,29 @@ void MainWindow::ConnectMenuEvents() {
     ui->action_Post_Processing_Shaders->setVisible(false);
 #endif
 
-    connect_menu(ui->action_Reset_Window_Size_720, &MainWindow::ResetWindowSize720);
-    connect_menu(ui->action_Reset_Window_Size_900, &MainWindow::ResetWindowSize900);
-    connect_menu(ui->action_Reset_Window_Size_1080, &MainWindow::ResetWindowSize1080);
+    connect_menu(ui->action_Reset_Window_Size_720, [this] { ResetWindowSizePhysical(1280, 720); });
+    connect_menu(ui->action_Reset_Window_Size_900, [this] { ResetWindowSizePhysical(1600, 900); });
+    connect_menu(ui->action_Reset_Window_Size_1080, [this] { ResetWindowSizePhysical(1920, 1080); });
+    connect_menu(ui->action_Reset_Window_Size_1440, [this] { ResetWindowSizePhysical(2560, 1440); });
+    connect_menu(ui->action_Reset_Window_Size_2160, [this] { ResetWindowSizePhysical(3840, 2160); });
     ui->menu_Reset_Window_Size->addActions({ui->action_Reset_Window_Size_720,
                                             ui->action_Reset_Window_Size_900,
-                                            ui->action_Reset_Window_Size_1080});
+                                            ui->action_Reset_Window_Size_1080,
+                                            ui->action_Reset_Window_Size_1440,
+                                            ui->action_Reset_Window_Size_2160});
 
     connect_menu(ui->action_Grid_View, &MainWindow::SetGridView);
     connect_menu(ui->action_Tree_View, &MainWindow::SetTreeView);
     connect_menu(ui->action_Carousel_View, &MainWindow::SetCarouselView);
 
     game_size_actions = new QActionGroup(this);
-    game_size_actions->setExclusive(true);
+    // The bar's slider also reaches the sizes between these, which leave none checked.
+    game_size_actions->setExclusionPolicy(QActionGroup::ExclusionPolicy::ExclusiveOptional);
 
     for (size_t i = 0; i < default_game_icon_sizes.size(); i++) {
-        const auto current_size = UISettings::values.game_icon_size.GetValue();
         const auto size = default_game_icon_sizes[i].first;
         QAction* action = ui->menuGame_Icon_Size->addAction(GetTranslatedGameIconSize(i));
         action->setCheckable(true);
-
-        if (current_size == size)
-            action->setChecked(true);
-
         game_size_actions->addAction(action);
 
         connect(action, &QAction::triggered, this, [this, size](bool checked) {
@@ -2102,7 +2186,7 @@ void MainWindow::ConnectMenuEvents() {
         });
     }
 
-    CheckIconSize();
+    SyncIconSizeActions();
 
     ui->action_Show_Game_Name->setChecked(UISettings::values.show_game_name.GetValue());
     connect(ui->action_Show_Game_Name, &QAction::triggered, this, &MainWindow::ToggleShowGameName);
@@ -2277,8 +2361,10 @@ void MainWindow::UpdateMenuState() {
 
     if (emulation_running && is_paused) {
         ui->action_Pause->setText(tr("&Continue"));
+        ui->action_Pause->setIcon(QtCommon::Icons::Get(QStringLiteral("play")));
     } else {
         ui->action_Pause->setText(tr("&Pause"));
+        ui->action_Pause->setIcon(QtCommon::Icons::Get(QStringLiteral("pause")));
     }
 
     multiplayer_state->UpdateNotificationStatus();
@@ -2797,6 +2883,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     }
     if (ui->action_Fullscreen->isChecked()) {
         ShowFullscreen();
+    } else if (Settings::CurrentProgramIsSwitch2()) {
+        FitWindowToDisplay();
     } else {
         if (Settings::IsDockedMode()) {
             ResetWindowSize1080();
@@ -2816,9 +2904,7 @@ bool MainWindow::OnShutdownBegin() {
         return false;
     }
 
-    if (ui->action_Fullscreen->isChecked()) {
-        HideFullscreen();
-    }
+    HideFullscreen();
 
     AllowOSSleep();
 
@@ -2916,6 +3002,7 @@ void MainWindow::OnEmulationStopped() {
     if (QtCommon::emu_thread && QtCommon::emu_thread->isRunning()) {
         return;
     }
+    HideFullscreen();
     shutdown_timer.stop();
     emu_terminate_timer.stop();
     if (QtCommon::emu_thread) {
@@ -4017,6 +4104,9 @@ void MainWindow::ToggleFullscreen() {
 // We're going to return the screen that the given window has the most pixels on
 static QScreen* GuessCurrentScreen(QWidget* window) {
     const QList<QScreen*> screens = QGuiApplication::screens();
+    if (screens.isEmpty()) {
+        return nullptr;
+    }
     return *std::max_element(
         screens.cbegin(), screens.cend(), [window](const QScreen* left, const QScreen* right) {
             const QSize left_size = left->geometry().intersected(window->geometry()).size();
@@ -4026,70 +4116,83 @@ static QScreen* GuessCurrentScreen(QWidget* window) {
         });
 }
 
-bool MainWindow::UsingExclusiveFullscreen() {
+static bool UsesQtFullscreenState() {
+#ifdef _WIN32
+    return true;
+#else
     return Settings::values.fullscreen_mode.GetValue() == Settings::FullscreenMode::Exclusive ||
            QGuiApplication::platformName() == QStringLiteral("wayland") ||
            QGuiApplication::platformName() == QStringLiteral("wayland-egl");
+#endif
 }
 
 void MainWindow::ShowFullscreen() {
-    const auto show_fullscreen = [this](QWidget* window) {
-        if (UsingExclusiveFullscreen()) {
-            window->showFullScreen();
-            return;
-        }
-        window->hide();
-        window->setWindowFlags(window->windowFlags() | Qt::FramelessWindowHint);
-        const auto screen_geometry = GuessCurrentScreen(window)->geometry();
-        window->setGeometry(screen_geometry.x(), screen_geometry.y(), screen_geometry.width(),
-                            screen_geometry.height() + 1);
-        window->raise();
-        window->showNormal();
-    };
+    if (fullscreen_window) {
+        return;
+    }
 
     if (ui->action_Single_Window_Mode->isChecked()) {
+        fullscreen_window = this;
         UISettings::values.geometry = saveGeometry();
-
         ui->menubar->hide();
         statusBar()->hide();
-
-        show_fullscreen(this);
     } else {
+        fullscreen_window = render_window;
         UISettings::values.renderwindow_geometry = render_window->saveGeometry();
-        show_fullscreen(render_window);
     }
+
+    render_window->SetFramebufferFill(ui->action_Fill_Display_In_Fullscreen->isChecked());
+    auto* const screen = UsesQtFullscreenState() ? nullptr : GuessCurrentScreen(fullscreen_window);
+    if (!screen) {
+        fullscreen_window->showFullScreen();
+        return;
+    }
+
+    const auto screen_geometry = screen->geometry();
+    fullscreen_window_flags = fullscreen_window->windowFlags();
+    fullscreen_window->hide();
+    fullscreen_window->setWindowFlag(Qt::FramelessWindowHint);
+    fullscreen_window->setGeometry(screen_geometry.x(), screen_geometry.y(), screen_geometry.width(),
+                                   screen_geometry.height() + 1);
+    fullscreen_window->raise();
+    fullscreen_window->showNormal();
 }
 
 void MainWindow::HideFullscreen() {
-    if (ui->action_Single_Window_Mode->isChecked()) {
-        if (UsingExclusiveFullscreen()) {
-            showNormal();
-            restoreGeometry(UISettings::values.geometry);
-        } else {
-            hide();
-            setWindowFlags(windowFlags() & ~Qt::FramelessWindowHint);
-            restoreGeometry(UISettings::values.geometry);
-            raise();
-            show();
-        }
+    auto* const window = std::exchange(fullscreen_window, nullptr);
+    if (!window) {
+        return;
+    }
 
+    render_window->SetFramebufferFill(false);
+    const auto flags = std::exchange(fullscreen_window_flags, std::nullopt);
+    if (flags) {
+        window->hide();
+        window->setWindowFlags(*flags);
+    } else {
+        window->showNormal();
+    }
+
+    if (window == this) {
+        restoreGeometry(UISettings::values.geometry);
         statusBar()->setVisible(ui->action_Show_Status_Bar->isChecked());
         ui->menubar->show();
     } else {
-        if (UsingExclusiveFullscreen()) {
-            render_window->showNormal();
-            render_window->restoreGeometry(UISettings::values.renderwindow_geometry);
-        } else {
-            render_window->hide();
-            render_window->setWindowFlags(windowFlags() & ~Qt::FramelessWindowHint);
-            render_window->restoreGeometry(UISettings::values.renderwindow_geometry);
-            render_window->raise();
-            render_window->show();
-        }
+        render_window->restoreGeometry(UISettings::values.renderwindow_geometry);
+    }
+
+    if (flags) {
+        window->raise();
+        window->show();
     }
 }
 
 void MainWindow::ToggleWindowMode() {
+    const bool was_fullscreen = fullscreen_window != nullptr;
+    if (was_fullscreen) {
+        HideFullscreen();
+    }
+
     if (ui->action_Single_Window_Mode->isChecked()) {
         // Render in the main window...
         render_window->BackupGeometry();
@@ -4112,6 +4215,10 @@ void MainWindow::ToggleWindowMode() {
             game_list->show();
         }
     }
+
+    if (was_fullscreen) {
+        ShowFullscreen();
+    }
 }
 
 void MainWindow::ResetWindowSize(u32 width, u32 height) {
@@ -4122,7 +4229,7 @@ void MainWindow::ResetWindowSize(u32 width, u32 height) {
     // Wayland drops a window out of a compositor-managed fullscreen/maximized state when the
     // client resizes it. Such a window was not sized by us, so leave it alone.
     QWidget* const target = single_window ? static_cast<QWidget*>(this) : render_window;
-    if (target->isFullScreen() || target->isMaximized()) {
+    if (target == fullscreen_window || target->isFullScreen() || target->isMaximized()) {
         return;
     }
 
@@ -4158,12 +4265,63 @@ void MainWindow::ResetWindowSize(u32 width, u32 height) {
     }
 }
 
-void MainWindow::ResetWindowSize720() {
-    ResetWindowSize(Layout::ScreenUndocked::Width, Layout::ScreenUndocked::Height);
+void MainWindow::ResetWindowSizePhysical(u32 width, u32 height) {
+    const bool single_window = ui->action_Single_Window_Mode->isChecked();
+    QWidget* const target = single_window ? static_cast<QWidget*>(this) : render_window;
+    if (target == fullscreen_window || target->isFullScreen() || target->isMaximized()) {
+        return;
+    }
+    QScreen* const screen = target->screen();
+    const QRect available = screen ? screen->availableGeometry() : QRect();
+    const QSize decoration = (target->frameGeometry().size() - target->size()).expandedTo(QSize(0, 0));
+    const int ui_height = single_window
+                              ? menuBar()->height() + (ui->action_Show_Status_Bar->isChecked()
+                                                           ? statusBar()->height()
+                                                           : 0)
+                              : 0;
+    const auto fit = Layout::FitRequestedWindowSize(
+        width, height, target->devicePixelRatioF(),
+        available.isEmpty() ? 1000000U : static_cast<u32>(available.width()),
+        available.isEmpty() ? 1000000U : static_cast<u32>(available.height()),
+        decoration.width(), decoration.height(), ui_height, Settings::values.aspect_ratio.GetValue());
+    target->resize(fit.width, fit.height);
+    if (!available.isEmpty()) {
+        const QRect frame = target->frameGeometry();
+        const int x = (std::clamp)(frame.x(), available.left(),
+                                   (std::max)(available.left(), available.right() - frame.width() + 1));
+        const int y = (std::clamp)(frame.y(), available.top(),
+                                   (std::max)(available.top(), available.bottom() - frame.height() + 1));
+        target->move(target->pos() + QPoint(x - frame.x(), y - frame.y()));
+    }
 }
 
-void MainWindow::ResetWindowSize900() {
-    ResetWindowSize(1600U, 900U);
+void MainWindow::FitWindowToDisplay() {
+    const bool single_window = ui->action_Single_Window_Mode->isChecked();
+    QWidget* const target = single_window ? static_cast<QWidget*>(this) : render_window;
+    if (target == fullscreen_window || target->isFullScreen() || target->isMaximized()) {
+        return;
+    }
+    QScreen* const screen = target->screen();
+    if (!screen || screen->availableGeometry().isEmpty()) {
+        Settings::IsDockedMode() ? ResetWindowSize1080() : ResetWindowSize720();
+        return;
+    }
+    const QRect available = screen->availableGeometry();
+    const QSize decoration = (target->frameGeometry().size() - target->size()).expandedTo(QSize(0, 0));
+    const int extra_height = single_window
+                                 ? menuBar()->height() + (ui->action_Show_Status_Bar->isChecked()
+                                                              ? statusBar()->height()
+                                                              : 0)
+                                 : 0;
+    const auto fit = Layout::FitWindowToDisplay(
+        available.x(), available.y(), available.width(), available.height(), decoration.width(),
+        decoration.height(), extra_height, Settings::values.aspect_ratio.GetValue());
+    target->resize(fit.width, fit.height);
+    target->move(fit.x, fit.y);
+}
+
+void MainWindow::ResetWindowSize720() {
+    ResetWindowSize(Layout::ScreenUndocked::Width, Layout::ScreenUndocked::Height);
 }
 
 void MainWindow::ResetWindowSize1080() {
@@ -4178,7 +4336,7 @@ void MainWindow::SetGameListMode(Settings::GameListMode mode) {
     UISettings::values.game_list_mode = mode;
     ui->action_Show_Game_Name->setEnabled(mode != Settings::GameListMode::TreeView);
 
-    CheckIconSize();
+    SyncIconSizeActions();
     game_list->ResetViewMode();
 }
 
@@ -4195,41 +4353,18 @@ void MainWindow::SetCarouselView() {
 }
 
 void MainWindow::SetGameIconSize(u32 size) {
-    UISettings::values.game_icon_size.SetValue(size);
+    // Each game list mode keeps its own size; the model holds icons at the largest one, so
+    // nothing needs rescanning.
+    UISettings::GameIconSizeSetting(UISettings::values.game_list_mode.GetValue()).SetValue(size);
+    SyncIconSizeActions();
+    game_list->UpdateIconSizes();
+}
+
+void MainWindow::SyncIconSizeActions() {
+    const u32 size = UISettings::GameIconSize();
     const auto actions = game_size_actions->actions();
     for (size_t i = 0; i < default_game_icon_sizes.size(); i++) {
         actions.at(i)->setChecked(default_game_icon_sizes[i].first == size);
-    }
-    CheckIconSize();
-
-    game_list->UpdateIconSizes();
-    game_list->RefreshGameDirectory();
-}
-
-void MainWindow::CheckIconSize() {
-    // When in grid/carousel view mode, with text off
-    // there is no point in having icons turned off
-    auto actions = game_size_actions->actions();
-    if (UISettings::values.game_list_mode.GetValue() != Settings::GameListMode::TreeView &&
-        !UISettings::values.show_game_name.GetValue()) {
-        u32 newSize = UISettings::values.game_icon_size.GetValue();
-        if (newSize == 0) {
-            newSize = 64;
-            UISettings::values.game_icon_size.SetValue(newSize);
-        }
-
-        // Then disable the "none" action and update that menu.
-        for (size_t i = 0; i < default_game_icon_sizes.size(); i++) {
-            const auto current_size = newSize;
-            const auto size = default_game_icon_sizes[i].first;
-            if (current_size == size)
-                actions.at(i)->setChecked(true);
-        }
-
-        // Update this if you add anything before None.
-        actions.at(0)->setEnabled(false);
-    } else {
-        actions.at(0)->setEnabled(true);
     }
 }
 
@@ -4238,8 +4373,6 @@ void MainWindow::ToggleShowGameName() {
     const bool newValue = !setting.GetValue();
     ui->action_Show_Game_Name->setChecked(newValue);
     setting.SetValue(newValue);
-
-    CheckIconSize();
 
     game_list->UpdateIconSizes();
     game_list->RefreshGameDirectory();
@@ -4311,6 +4444,7 @@ void MainWindow::OpenConfigureDialog(bool select_profiles) {
         // Cancel
         configure_dialog.ApplyConfiguration();
     } else if (UISettings::values.reset_to_defaults) {
+        HideFullscreen();
         LOG_INFO(Frontend, "Resetting all settings to defaults");
         if (!Common::FS::RemoveFile(config->GetConfigFilePath())) {
             LOG_WARNING(Frontend, "Failed to remove configuration file");
@@ -4403,6 +4537,7 @@ void MainWindow::OpenConfigureDialog(bool select_profiles) {
 
     // Restart camera config
     if (emulation_running) {
+        render_window->OnFramebufferSizeChanged();
         render_window->FinalizeCamera();
         render_window->InitializeCamera();
     }
@@ -4627,6 +4762,9 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
     const bool is_powered_on = QtCommon::system->IsPoweredOn();
     Settings::RestoreGlobalState(is_powered_on);
     QtCommon::system->HIDCore().ReloadInputDevices();
+    if (is_powered_on) {
+        render_window->OnFramebufferSizeChanged();
+    }
 
     UISettings::values.configuration_applied = false;
 
@@ -4791,7 +4929,7 @@ void MainWindow::OnToggleFilterBar() {
 }
 
 void MainWindow::OnToggleStatusBar() {
-    statusBar()->setVisible(ui->action_Show_Status_Bar->isChecked());
+    statusBar()->setVisible(fullscreen_window != this && ui->action_Show_Status_Bar->isChecked());
 }
 
 void MainWindow::OnTogglePerfOverlay() {
@@ -5809,6 +5947,7 @@ void MainWindow::UpdateFilterText() {
 void MainWindow::UpdateAAText() {
     const auto aa_mode = Settings::values.anti_aliasing.GetValue();
     const auto aa_text = ConfigurationShared::anti_aliasing_texts_map.find(aa_mode)->second;
+    aa_status_button->setChecked(aa_mode != Settings::AntiAliasing::None);
     aa_status_button->setText(aa_mode == Settings::AntiAliasing::None
                                   ? QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "NO AA"))
                                   : aa_text.toUpper());
@@ -6266,11 +6405,6 @@ void MainWindow::RequestGameExit() {
 
     QtCommon::system->SetExitRequested(true);
     QtCommon::system->GetAppletManager().RequestExit();
-}
-
-void MainWindow::filterBarSetChecked(bool state) {
-    ui->action_Show_Filter_Bar->setChecked(state);
-    emit(OnToggleFilterBar());
 }
 
 #ifdef Q_OS_LINUX

@@ -21,6 +21,7 @@
 
 #include "common/common_types.h"
 #include "common/fs/file.h"
+#include "common/scratch_buffer.h"
 #include "core/file_sys/vfs/vfs_types.h"
 #include "core/file_sys/vfs/vfs_vector.h"
 #include "core/loader/loader.h"
@@ -41,7 +42,8 @@ struct NupSpillFile {
 struct NupDecompressCache {
     static constexpr std::size_t DefaultCap = 128 * 1024 * 1024;
 
-    using Entry = std::pair<std::size_t, std::vector<u8>>;
+    using Buffer = Common::ScratchBuffer<u8>;
+    using Entry = std::pair<std::size_t, Buffer>;
 
     std::mutex mutex;
     std::list<Entry> lru;
@@ -51,7 +53,7 @@ struct NupDecompressCache {
     std::filesystem::path spill_dir;
     std::unordered_map<std::size_t, std::shared_ptr<NupSpillFile>> spills;
 
-    std::vector<u8>* Find(std::size_t file_index) {
+    Buffer* Find(std::size_t file_index) {
         const auto it = index.find(file_index);
         if (it == index.end()) {
             return nullptr;
@@ -61,7 +63,7 @@ struct NupDecompressCache {
     }
 
     /// Takes ownership of `data` only when it is inserted.
-    void Insert(std::size_t file_index, std::vector<u8>& data) {
+    void Insert(std::size_t file_index, Buffer& data) {
         if (index.contains(file_index)) {
             return;
         }

@@ -33,6 +33,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_draw_resources.h"
 
 #include "video_core/renderer_vulkan/nvn/nvn_sparse.h"
+#include "video_core/renderer_vulkan/nvn/nvn_storage_pressure.h"
 #include "video_core/renderer_vulkan/nvn/nvn_upload.h"
 #include "video_core/textures/decoders.h"
 
@@ -1833,10 +1834,13 @@ void Context::Impl::TrimStorageCache(bool at_present, u64 retire_seq) {
     // a few presents, not at every storage created.
     constexpr u64 PASS_INTERVAL_PRESENTS = 120;
     constexpr u64 HARD_PRESSURE_INTERVAL_PRESENTS = 2;
+    constexpr u64 SOFT_PRESSURE_INTERVAL_PRESENTS = 4;
+    constexpr u64 ALLOCATION_PRESSURE_CREDIT_COOLDOWN = 120;
     // Superseded-storage tests per pass (each scans the storages over the tested one's bytes).
     constexpr size_t MAX_SUPERSEDED_TESTS = 1024;
     const u64 presents = stats.presents.load(std::memory_order_relaxed);
     const bool over_budget = storage_cache_bytes > storage_cache_budget;
+    std::optional<Device::DeviceMemoryPressure> memory;
     if (trim_legacy) {
         if (at_present || !over_budget ||
             (storage_cache_bytes < trim_floor_bytes && presents < trim_next_present)) {
@@ -1848,18 +1852,28 @@ void Context::Impl::TrimStorageCache(bool at_present, u64 retire_seq) {
         // device-local allocations over the budget (EDEN_NX2_TRY_VMA_DEVICE_STRICT) bring it
         // forward: the driver pages until the cache sheds what it can rebuild.
         const u64 strict_over_budget = spills.over_budget_count.load(std::memory_order_relaxed);
+        const u32 allocator_pressure = allocator->MemoryPressureEvents();
+        const bool allocation_pressure = allocator_pressure != trim_seen_allocator_pressure;
+        const bool allocator_pressure_due = allocation_pressure &&
+                                            presents >= trim_allocator_next_present;
+        if (allocation_pressure) {
+            trim_slack_credit_resume_present = presents + ALLOCATION_PRESSURE_CREDIT_COOLDOWN;
+        }
+        if (allocator_pressure_due) {
+            trim_seen_allocator_pressure = allocator_pressure;
+            trim_allocator_next_present = presents + SOFT_PRESSURE_INTERVAL_PRESENTS;
+        }
         bool hard_pressure_due = false;
         if (presents >= trim_hard_next_present) {
-            const u64 budget = device.GetDeviceMemoryBudget();
-            if (budget != 0 &&
-                device.GetDeviceMemoryUsage() + device.GetDeviceMemorySlack() > budget) {
+            memory = device.GetDeviceMemoryPressure(vma);
+            if (memory->budget != 0 && memory->occupied > memory->budget) {
                 hard_pressure_due = true;
             } else {
                 trim_hard_next_present = presents + HARD_PRESSURE_INTERVAL_PRESENTS;
             }
         }
         if (presents < trim_next_present && strict_over_budget == trim_seen_over_budget &&
-            !hard_pressure_due) {
+            !allocator_pressure_due && !hard_pressure_due) {
             return;
         }
         trim_seen_over_budget = strict_over_budget;
@@ -1867,47 +1881,42 @@ void Context::Impl::TrimStorageCache(bool at_present, u64 retire_seq) {
                (storage_cache_bytes < trim_floor_bytes && presents < trim_next_present)) {
         return;
     }
-    // The device near its memory budget (85% soft threshold, 100% hard threshold via
-    // VK_EXT_memory_budget; the allocator's empty block space counts and the driver counts it too)
-    // sheds rebuildable storages before spills begin.
-    u64 device_budget = 0;
-    u64 device_used = 0;
+    // Hard pressure follows physical use. Soft pressure allows bounded reuse of this allocator's
+    // existing blocks, unless recent allocation failures show that the holes cannot be used.
     trim_device_excess = 0;
-    bool hard_pressure = false;
-    const auto refresh_pressure = [&](bool count_pass) {
-        if (trim_legacy || device_budget == 0) {
-            return;
-        }
-        device_used = device.GetDeviceMemoryUsage() + device.GetDeviceMemorySlack();
-        const u64 pressure_threshold = device_budget - (device_budget * 15) / 100;
-        hard_pressure = device_used > device_budget;
-        if (device_used > pressure_threshold) {
-            trim_device_excess = device_used - pressure_threshold;
-            if (count_pass && !(!at_present && !over_budget && !hard_pressure)) {
-                stats.storage_trim_pressure_passes.fetch_add(1, std::memory_order_relaxed);
-            }
-        } else {
-            trim_device_excess = 0;
-        }
+    const auto pressure = [&](const Device::DeviceMemoryPressure& snapshot) {
+        const u64 slack = presents >= trim_slack_credit_resume_present
+                              ? snapshot.replay_allocator_slack
+                              : 0;
+        return MeasureStoragePressure(snapshot.budget, snapshot.occupied, slack);
     };
+    StoragePressure current_pressure{};
     if (!trim_legacy) {
-        device_budget = device.GetDeviceMemoryBudget();
-        refresh_pressure(true);
+        if (!memory) {
+            memory = device.GetDeviceMemoryPressure(vma);
+        }
+        current_pressure = pressure(*memory);
     }
-    if (!at_present && !over_budget && !hard_pressure) {
+    trim_device_excess = current_pressure.excess;
+    if (!at_present && !over_budget && !current_pressure.hard) {
         return;
     }
-    if (trim_device_excess != 0) {
+    if (current_pressure.excess != 0) {
+        stats.storage_trim_pressure_passes.fetch_add(1, std::memory_order_relaxed);
         RetireCompleted();
         if (image_recycle_count != 0) {
             ClearRecycledImages();
         }
-        refresh_pressure(false);
+        memory = device.GetDeviceMemoryPressure(vma);
+        current_pressure = pressure(*memory);
+        trim_device_excess = current_pressure.excess;
     }
+    const bool hard_pressure = current_pressure.hard;
+    const u64 device_budget = memory ? memory->budget : 0;
+    const u64 device_used = memory ? memory->occupied : 0;
     const bool emergency_pressure =
         hard_pressure && device_budget != 0 && device_used > device_budget + device_budget / 4;
     constexpr size_t MAX_SOFT_PRESSURE_OPS_PER_PASS = 48;
-    constexpr u64 SOFT_PRESSURE_INTERVAL_PRESENTS = 4;
     const bool soft_pressure_capped = trim_device_excess != 0 && !hard_pressure;
     size_t pressure_ops = 0;
     const u64 budget_target = storage_cache_budget / 10 * 9;

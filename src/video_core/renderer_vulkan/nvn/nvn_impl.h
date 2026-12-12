@@ -558,6 +558,9 @@ struct InFlight {
     u64 seq{};
     /// Set by the replay thread once the work is on the GPU; guarded by Impl::state_mutex.
     bool submitted{false};
+    bool queue_finish_marker{};
+    bool queue_finish_observed{};
+    bool queue_finish_wait_error{};
     VkSemaphore semaphore{VK_NULL_HANDLE}; ///< Null: nothing was submitted, complete at once.
     u64 value{};
     /// Replay thread only: highest timeline value actually accepted by vkQueueSubmit for this
@@ -687,6 +690,7 @@ struct CmdPresent {
 };
 struct CmdSetTitle {
     u64 title_id;
+    std::array<u8, 32> build_id{};
 };
 struct CmdMapVirtual {
     u64 pool_serial;
@@ -1012,6 +1016,8 @@ struct Context::Impl {
     std::deque<Command> commands;
     std::deque<std::shared_ptr<InFlight>> inflight;
     std::function<void(u64)> completion_callback;
+    std::map<u64, u64> queue_finish_requests; ///< Marker and predecessor, guarded by state_mutex.
+    std::function<void(u64)> queue_finish_callback;
     std::mutex callback_mutex; ///< Held while completion_callback runs (and while it is replaced).
     /// Set once when the Vulkan device was lost; never cleared. From then on the replay completes
     /// submissions and presents without running them.
@@ -1128,9 +1134,27 @@ struct Context::Impl {
     std::optional<bool> mkw_bc3_atlas_supported;
     bool MkwBc3AtlasSupported();
     bool mkw_coalesce_early_submit{};
-    // Sparse binds on the Vulkan queue must wait for older command buffers using the image.
-    VkSemaphore mkw_last_submit_semaphore{VK_NULL_HANDLE};
-    u64 mkw_last_submit_value{};
+    // Sparse binds on the physical Vulkan queue wait for older replay command buffers.
+    VkSemaphore last_replay_submit_semaphore{VK_NULL_HANDLE};
+    u64 last_replay_submit_value{};
+    struct SparseBindFlight {
+        u64 value{};
+        std::shared_ptr<const Storage> storage;
+        std::vector<u32> detached_pages;
+        std::chrono::steady_clock::time_point submitted{};
+        u32 image_binds{};
+    };
+    vk::Semaphore sparse_bind_timeline;
+    /// Updated under submit_mutex; also read by the replay thread.
+    u64 sparse_bind_submitted{};
+    std::atomic<u64> sparse_bind_completed{};
+    std::deque<SparseBindFlight> sparse_bind_flights;
+    VkResult SubmitSparseBind(VkBindSparseInfo info, std::shared_ptr<const Storage> storage,
+                              std::span<const u32> detached_pages, u32 image_binds, bool& queued);
+    /// For replay submissions or callers holding submit_mutex.
+    [[nodiscard]] std::pair<VkSemaphore, u64> SparseSubmitWait() const noexcept;
+    void RetireSparseBinds(bool drain = false);
+    void WaitSparseImageBinds(const Storage& storage);
     std::unordered_map<u64, std::shared_ptr<Pool>> pools;
     std::map<u64, std::shared_ptr<Pool>> pools_by_address;
     /// Bumped whenever a pool is created, destroyed or backed (the raw global table depends on
@@ -1411,6 +1435,9 @@ struct Context::Impl {
     /// Strict mode's over-budget allocations seen by the last pass: a new one brings the next
     /// pass at a present forward.
     u64 trim_seen_over_budget{0};
+    u32 trim_seen_allocator_pressure{};
+    u64 trim_allocator_next_present{};
+    u64 trim_slack_credit_resume_present{};
     /// Who keeps the textures the game no longer names alive (Sink::NoteTextureHolders, the
     /// recorder's last report), by serial; absent: the game's own texture. Replay thread only.
     std::unordered_map<u64, VC::TextureHolder> texture_holders;
@@ -1466,14 +1493,19 @@ struct Context::Impl {
         u32 width{};
         u32 height{};
     } present_scratch;
-    std::shared_ptr<WindowAdaptPass> window_filter;
-    Settings::ScalingFilter window_filter_setting{static_cast<Settings::ScalingFilter>(~0u)};
-    VkFormat window_filter_format{VK_FORMAT_UNDEFINED};
-    VkExtent2D window_filter_extent{};
-    bool window_filter_failed{};
-    std::shared_ptr<::Vulkan::FSR> window_fsr;
-    std::shared_ptr<::Vulkan::FSR3> window_fsr3;
-    std::shared_ptr<::Vulkan::SGSR> window_sgsr;
+    struct WindowFilter {
+        std::shared_ptr<WindowAdaptPass> pass;
+        std::shared_ptr<::Vulkan::FSR> fsr;
+        std::shared_ptr<::Vulkan::FSR3> fsr3;
+        std::shared_ptr<::Vulkan::SGSR> sgsr;
+        Settings::ScalingFilter setting{Settings::ScalingFilter::NearestNeighbor};
+        VkFormat format{VK_FORMAT_UNDEFINED};
+        VkExtent2D extent{};
+        bool failed{};
+    };
+    WindowFilter window_filter;
+    WindowFilter area_filter;
+    WindowFilter aligned_area_filter;
 
 
     // --- counters and render conditions (NvnIndirect; nvn_counters.cpp, nvn_exec.cpp) ---
@@ -1543,12 +1575,12 @@ struct Context::Impl {
     /// Pools with a VRAM mirror (MirrorInvalidateAll) and their bytes (budget).
     std::vector<Pool*> vram_mirrored;
     /// Subset of `vram_mirrored` whose `prefetch` flag is set (`PrefetchMirrors`).
-    struct PrefetchMirrorEntry {
-        Pool* pool{};
-        PoolMirror* mirror{};
-        const std::atomic<u64>* write_epoch{};
+    struct PrefetchMirrorGroup {
+        MirrorPrefetchMask pending;
+        std::array<Pool*, MirrorPrefetchMask::Capacity> pools{};
+        const VC::GuestMemory* tracker{};
     };
-    std::vector<PrefetchMirrorEntry> vram_prefetch_mirrors;
+    std::vector<std::unique_ptr<PrefetchMirrorGroup>> vram_prefetch_mirrors;
     std::atomic<u64> vram_mirror_bytes{0}; ///< read by DescribeState
     bool vram_mirror_no_tracker_logged{false};
     /// EDEN_NX2_NVN_WB_MONITOR: counters of every mirror created (never removed; DescribeState).

@@ -18,7 +18,9 @@ using AudioCore::Sink::StreamType;
 
 class TestStream final : public SinkStream {
 public:
-    explicit TestStream(Core::System& system_) : SinkStream{system_, StreamType::Out} {}
+    explicit TestStream(Core::System& system_) : SinkStream{system_, StreamType::Out} {
+        paused = false;
+    }
 };
 
 constexpr std::size_t CallbackFrames = 480;

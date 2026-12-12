@@ -48,10 +48,14 @@ constexpr u32 PackedRootTableBank = 17;
     return insn.Bits(38, 16) + table_offset;
 }
 
-/// ConstantOffset of a register-indexed load (c[b][Ra + imm]): the immediate is signed, so Mesa
-/// NAK folds palette[id - 2] into c[0x1][R + -0x18].
+/// The offset of an indexed constant load (LDC c[b][Ra + imm], ULDC c[b][URa + imm]): the
+/// immediate is signed, as Maxwell's LDC offset (Ocarina of Time's foliage culling reads
+/// c[0x4][R15 - 0x1e]).
 [[nodiscard]] constexpr u32 IndexedConstantOffset(const Instruction& insn) noexcept {
-    return ConstantOffset(insn) - (insn.Bits(53, 1) != 0U ? 0x10000U : 0U);
+    const u32 bank = insn.Bits(54, 5);
+    const u32 table_offset =
+        bank >= FirstRootTableBank ? (bank - FirstRootTableBank) * RootTableBytes : 0;
+    return static_cast<u32>(static_cast<s32>(static_cast<s16>(insn.Bits(38, 16)))) + table_offset;
 }
 
 /// cx[URh][offset] as an ALU operand (bit 91, Mesa NAK on NVK): URh:URh+1 (bits 32-37) is a
@@ -92,6 +96,7 @@ struct LoweringOptions {
     u64 native_code_address{};
     // Validation only. Translation gets the stage from the live or cached environment.
     TessellationStage tessellation_stage{};
+    bool register_copies{};
 };
 
 /// Non-owning view of a native Ampere program ready for direct translation.

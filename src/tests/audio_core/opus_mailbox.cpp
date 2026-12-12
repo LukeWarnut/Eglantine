@@ -9,9 +9,9 @@
 #include "core/core.h"
 
 TEST_CASE("Opus clients share requests and replies without overwriting each other", "[audio_core]") {
-    using namespace AudioCore::ADSP;
-    Core::System system;
+    using AudioCore::ADSP::Direction;
     namespace AdspOpus = AudioCore::ADSP::OpusDecoder;
+    Core::System system;
     AdspOpus::OpusDecoder decoder{system};
     decoder.Send(Direction::DSP, AdspOpus::Start);
     REQUIRE(decoder.Receive(Direction::Host) == AdspOpus::StartOK);

@@ -30,26 +30,39 @@ namespace Settings {
 
 const char* TranslateCategory(Settings::Category category);
 
+constexpr u32 JitCodeCacheMinMiB = 32;
+constexpr u32 JitCodeCacheMaxMiB = 1024;
+#if defined(ARCHITECTURE_arm64) || defined(__sun__) || defined(__NetBSD__) || \
+    defined(__DragonFly__) || defined(__OpenBSD__)
+constexpr bool JitCodeCacheSizeConfigurable = false;
+#else
+constexpr bool JitCodeCacheSizeConfigurable = true;
+#endif
+[[nodiscard]] u32 EffectiveJitCodeCacheSizeMiB(u32 configured_size_mib);
+
 struct ResolutionScalingInfo {
     u32 up_scale{1};
     u32 down_shift{0};
+    u32 down_divisor{1};
     f32 up_factor{1.0f};
     f32 down_factor{1.0f};
     bool active{};
     bool downscale{};
+    bool preserve_guest_dimensions{};
 
     s32 ScaleUp(s32 value) const {
         if (value == 0) {
             return 0;
         }
-        return (std::max)((value * static_cast<s32>(up_scale)) >> static_cast<s32>(down_shift), 1);
+        return (std::max)(((value * static_cast<s32>(up_scale)) >> static_cast<s32>(down_shift)) /
+                              static_cast<s32>(down_divisor), 1);
     }
 
     u32 ScaleUp(u32 value) const {
         if (value == 0U) {
             return 0U;
         }
-        return (std::max)((value * up_scale) >> down_shift, 1U);
+        return (std::max)(((value * up_scale) >> down_shift) / down_divisor, 1U);
     }
 };
 
@@ -261,15 +274,13 @@ struct Values {
                                                     CpuBackend::Dynarmic,
 #endif
                                                     CpuBackend::Dynarmic,
-#ifdef HAS_NCE
-                                                    CpuBackend::Nce,
-#else
-                                                    CpuBackend::Dynarmic,
-#endif
+                                                    CpuBackend::ScarletNx,
                                                     "cpu_backend",
                                                     Category::Cpu};
     SwitchableSetting<CpuAccuracy, true> cpu_accuracy{linkage, CpuAccuracy::Auto,
                                                       "cpu_accuracy", Category::Cpu};
+    Setting<u32, true> jit_code_cache_size{linkage, 512, JitCodeCacheMinMiB, JitCodeCacheMaxMiB,
+                                          "jit_code_cache_size", Category::Cpu};
     SwitchableSetting<CpuClock> cpu_clock{linkage,
                                               CpuClock::Normal,
                                               "fast_cpu_time",
@@ -409,6 +420,9 @@ struct Values {
     ResolutionScalingInfo resolution_info{};
     SwitchableSetting<ResolutionSetup> resolution_setup{linkage, ResolutionSetup::Res1X,
                                                         "resolution_setup", Category::Renderer};
+    SwitchableSetting<Nx2RenderTarget> nx2_render_target{linkage, Nx2RenderTarget::Legacy,
+                                                         "nx2_render_target", Category::Renderer,
+                                                         Specialization::Default, true, true};
 
     SwitchableSetting<VSyncMode, true> vsync_mode{linkage,
                                                   VSyncMode::Fifo,
@@ -704,6 +718,12 @@ struct Values {
     // overrides it. Applied when the Vulkan device is created (game start).
     SwitchableSetting<bool> graphics_pipeline_library{linkage, false, "graphics_pipeline_library",
                                                       Category::RendererAdvanced};
+
+    // Lowers native vertex programs from Ampere SASS to Maxwell before translating them, rather
+    // than using the direct Ampere frontend. The same lowering is picked automatically for a
+    // program whose direct translation is rejected or whose pipeline fails to build.
+    SwitchableSetting<bool> force_maxwell_vertex{linkage, false, "force_maxwell_vertex",
+                                                 Category::RendererAdvanced};
 
     // Linux: the NVIDIA or Mesa driver's shader cache in a folder of our own
     // (ConfigureDriverShaderCache),
@@ -1110,6 +1130,8 @@ struct Values {
     Setting<bool> enable_fs_access_log{linkage, false, "enable_fs_access_log", Category::Debugging};
     Setting<bool> reporting_services{
                                      linkage, false, "reporting_services", Category::Debugging, Specialization::Default, false};
+    Setting<bool> jit_compile_diagnostics{linkage, false, "jit_compile_diagnostics",
+                                          Category::Debugging, Specialization::Default, false};
     Setting<bool> quest_flag{linkage, false, "quest_flag", Category::Debugging};
     Setting<bool> use_dev_keys{linkage, false, "use_dev_keys", Category::Debugging};
     Setting<bool> disable_macro_jit{linkage, false, "disable_macro_jit",
@@ -1229,6 +1251,11 @@ struct NvnHleChoice {
 // GPU is created) and until it ends.
 [[nodiscard]] NvnHleChoice ResolveNvnHle();
 [[nodiscard]] const char* NvnHleReasonText(NvnHleReason reason);
+// Emulated GPU path, Switch 2 programs: depth-compare samples whose texture handle a shader reads
+// at run time (from a light record) look the texture up in a table of the guest's texture and
+// sampler pools (renderer_vulkan/vk_bindless_table.h). On unless EDEN_NX2_BINDLESS_TABLE=0.
+// Valid at the same times as ResolveNvnHle().
+[[nodiscard]] bool EmulatedBindlessTable();
 
 // The ASTC recompression in effect: astc_recompression, unless the renderer picked another one
 // for the running program (the configuration is left as is). The core clears it on load.
@@ -1259,6 +1286,8 @@ std::string GetTimeZoneString(TimeZone time_zone);
 void LogSettings();
 
 void TranslateResolutionInfo(ResolutionSetup setup, ResolutionScalingInfo& info);
+void TranslateNx2ResolutionInfo(Nx2RenderTarget target, bool docked, ResolutionScalingInfo& info);
+std::optional<Nx2RenderTarget> MatchingNx2RenderTarget(ResolutionSetup setup, bool docked);
 void UpdateRescalingInfo();
 
 // Restore the global state of all applicable settings in the Values struct

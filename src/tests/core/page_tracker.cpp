@@ -11,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <random>
 #include <set>
 #include <thread>
 #include <utility>
@@ -107,6 +108,120 @@ TEST_CASE("PageTracker: armed pages trap the first write, then run free until co
         CHECK(sink.Cached(page));
     }
     CHECK(Collect(state, id).empty());
+}
+
+TEST_CASE("PageTracker: overlap queries keep owner order as registrations change",
+          "[core][page_tracker]") {
+    struct Range {
+        u64 begin;
+        u64 end;
+        u64 owner;
+    };
+    FakeSink sink;
+    PageTrackerState state{sink};
+    std::vector<Range> ranges;
+    std::vector<PageTrackerState::AccessHit> hits;
+    const auto add = [&](u64 begin, u64 end) {
+        const auto owner = state.Register(begin, end, false);
+        REQUIRE(owner != 0);
+        state.ArmAccess(owner, begin, end);
+        ranges.push_back({begin, end, owner});
+    };
+    const auto check = [&](u64 begin, u64 end) {
+        std::vector<Range> expected;
+        for (const auto& range : ranges) {
+            if (range.begin < end && range.end > begin) {
+                expected.push_back(range);
+            }
+        }
+        std::sort(expected.begin(), expected.end(), [](const Range& a, const Range& b) {
+            return std::pair{a.begin, a.owner} > std::pair{b.begin, b.owner};
+        });
+        hits.clear();
+        state.CollectAccessHits(begin, end, hits);
+        REQUIRE(hits.size() == expected.size());
+        for (size_t i = 0; i < hits.size(); ++i) {
+            CHECK(hits[i].owner == expected[i].owner);
+            CHECK(hits[i].page_begin == (std::max)(begin, expected[i].begin));
+            CHECK(hits[i].page_end == (std::min)(end, expected[i].end));
+        }
+    };
+
+    add(1, 2048);
+    for (u64 page = 32; page < 1024; page += 16) {
+        add(page, page + 1);
+    }
+    for (size_t i = 0; i < 20; ++i) {
+        add(256, 258);
+    }
+    check(255, 256);
+    check(256, 257);
+    check(258, 259);
+    check(2032, 2048);
+    check(2048, 2049);
+    state.Unregister(ranges.front().owner);
+    ranges.erase(ranges.begin());
+    check(2032, 2048);
+    check(256, 257);
+
+    std::mt19937 rng{20261206};
+    for (size_t step = 0; step < 256; ++step) {
+        if (step % 3 != 0) {
+            const u64 begin = (rng() % 160) * 8;
+            add(begin, begin + 1 + rng() % 24);
+        } else {
+            const size_t index = rng() % ranges.size();
+            state.Unregister(ranges[index].owner);
+            ranges.erase(ranges.begin() + index);
+        }
+        const u64 query = rng() % 1280;
+        check(query, query + 1 + rng() % 96);
+    }
+}
+
+TEST_CASE("PageTracker: pending owner mask follows writes, remaps and removal",
+          "[core][page_tracker][mirror-prefetch]") {
+    FakeSink sink;
+    PageTrackerState state{sink};
+    const u64 left = state.Register(100, 102, true);
+    const u64 right = state.Register(100, 103, true);
+    const u64 other = state.Register(200, 201, false);
+    auto group = std::make_shared<std::atomic<u64>>(0);
+    auto separate = std::make_shared<std::atomic<u64>>(0);
+    REQUIRE(state.WatchWriteMask(left, group, 1));
+    REQUIRE(state.WatchWriteMask(right, group, 2));
+    REQUIRE(state.WatchWriteMask(other, separate, 1));
+    CHECK_FALSE(state.WatchWriteMask(left, separate, 1));
+    CHECK_FALSE(state.WatchWriteMask(left, group, 2));
+    CHECK_FALSE(state.WatchWriteMask(left, group, 3));
+
+    state.OnWrite(100, 101);
+    CHECK(group->exchange(0) == 3);
+    CHECK(separate->load() == 0);
+    state.OnWrite(100, 101);
+    CHECK(group->load() == 0);
+    CHECK(Collect(state, left) == Runs{{100, 101}});
+    CHECK(Collect(state, right) == Runs{{100, 101}});
+    state.OnRemap(100, 101, false);
+    CHECK(group->exchange(0) == 3);
+    CHECK(state.WriteEpoch(left)->load() == 2);
+    CHECK(state.WriteEpoch(right)->load() == 2);
+
+    state.OnWrite(200, 201);
+    CHECK(separate->load() == 0);
+    state.Arm(other, 200, 201);
+    state.OnWrite(200, 201);
+    CHECK(separate->load() == 1);
+
+    state.Unregister(left);
+    state.OnRemap(101, 102, true);
+    CHECK(group->load() == 2);
+    const std::weak_ptr removed_group{group};
+    group.reset();
+    CHECK_FALSE(removed_group.expired());
+    state.Unregister(right);
+    CHECK(removed_group.expired());
+    CHECK_FALSE(state.WatchWriteMask(right, separate, 1));
 }
 
 TEST_CASE("PageTracker: PeekDirty and CollectDirtyAndDisarm avoid Protection changes",
@@ -294,6 +409,50 @@ TEST_CASE("PageTracker: overlapping owners collect independently", "[core][page_
     CHECK_FALSE(sink.Cached(2));
     state.Unregister(b);
     CHECK_FALSE(sink.Cached(7));
+}
+
+TEST_CASE("PageTracker: owner IDs survive insertions and retire with their claims",
+          "[core][page_tracker]") {
+    FakeSink sink;
+    PageTrackerState state{sink};
+    const u64 tracked = state.Register(1000, 1010, true);
+    const u64 overlapping = state.Register(1005, 1015, false);
+    const auto epoch = state.WriteEpoch(tracked);
+    REQUIRE(epoch);
+    state.ArmAccess(tracked, 1007, 1008);
+    std::vector<PageTrackerState::AccessHit> in_flight;
+    state.CollectAccessHits(1007, 1008, in_flight);
+    REQUIRE(in_flight.size() == 1);
+
+    std::array<u64, 512> other_ids{};
+    for (size_t i = 0; i < other_ids.size(); ++i) {
+        // Insert on both sides of the overlapping owners in the address-ordered list.
+        const u64 page = i % 2 == 0 ? i : 2000 + i;
+        other_ids[i] = state.Register(page, page + 1, false);
+    }
+    state.OnWrite(1006, 1007);
+    CHECK(state.WriteEpoch(tracked) == epoch);
+    CHECK(state.AnyDirty(tracked, 1006, 1007));
+    CHECK_FALSE(state.AnyDirty(overlapping, 1006, 1007));
+    CHECK(Collect(state, tracked) == Runs{{1006, 1007}});
+    state.Unregister(tracked);
+    CHECK_FALSE(state.WriteEpoch(tracked));
+    CHECK_FALSE(state.AnyDirty(tracked, 1006, 1007));
+
+    const u64 replacement = state.Register(1000, 1010, true);
+    REQUIRE(replacement != tracked);
+    state.ArmAccess(replacement, 1007, 1008);
+    state.FinishAccess(in_flight);
+    CHECK(state.AccessArmed(1007));
+    state.DisarmAccess(replacement, 1007, 1008);
+    state.Unregister(overlapping);
+    state.Unregister(replacement);
+    CHECK_FALSE(sink.Cached(1007));
+    for (const u64 id : other_ids) {
+        state.Unregister(id);
+    }
+    CHECK(state.Empty());
+    CHECK_FALSE(state.HasAccessTraps());
 }
 
 TEST_CASE("PageTracker: access traps call back once and survive a re-arm during the callback",

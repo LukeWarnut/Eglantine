@@ -71,21 +71,31 @@ void PageTrackerState::RunEmitter::Flush() {
 
 template <typename Func>
 void PageTrackerState::ForEachOwner(u64 page_begin, u64 page_end, Func&& func) const {
-    // Owners are sorted by their first page; the longest range bounds how far back one can start
-    // and still reach page_begin.
-    auto it = std::upper_bound(owners.begin(), owners.end(), page_end - 1,
-                               [](u64 page, const std::unique_ptr<Owner>& owner) {
-                                   return page < owner->page_begin;
-                               });
-    while (it != owners.begin()) {
-        --it;
-        Owner& owner = **it;
-        if (owner.page_begin + max_pages <= page_begin) {
+    if (page_begin >= page_end) {
+        return;
+    }
+    const auto limit = std::lower_bound(owners.begin(), owners.end(), page_end,
+                                        [](const std::unique_ptr<Owner>& owner, u64 page) {
+                                            return owner->page_begin < page;
+                                        });
+    size_t end = static_cast<size_t>(limit - owners.begin());
+    while (end != 0) {
+        const size_t block = (end - 1) / OwnerBlockSize;
+        const auto bounds = owner_block_ends[block];
+        if (bounds.prefix_max_end <= page_begin) {
             break;
         }
-        if (owner.page_end > page_begin) {
-            func(owner);
+        const size_t begin = block * OwnerBlockSize;
+        if (bounds.max_end <= page_begin) {
+            end = begin;
+            continue;
         }
+        do {
+            Owner& owner = *owners[--end];
+            if (owner.page_end > page_begin) {
+                func(owner);
+            }
+        } while (end != begin);
     }
 }
 
@@ -108,12 +118,8 @@ void PageTrackerState::TrackedSpans(u64 page_begin, u64 page_end) {
 }
 
 PageTrackerState::Owner* PageTrackerState::Find(u64 id) {
-    for (const auto& owner : owners) {
-        if (owner->id == id) {
-            return owner.get();
-        }
-    }
-    return nullptr;
+    const auto it = owners_by_id.find(id);
+    return it == owners_by_id.end() ? nullptr : it->second;
 }
 
 const PageTrackerState::Owner* PageTrackerState::Find(u64 id) const {
@@ -133,10 +139,20 @@ PageClaim PageTrackerState::ClaimOf(u64 page, bool& tracked) const {
     return claim;
 }
 
-void PageTrackerState::RecomputeMaxPages() {
-    max_pages = 0;
-    for (const auto& owner : owners) {
-        max_pages = (std::max)(max_pages, owner->page_end - owner->page_begin);
+void PageTrackerState::RebuildOwnerBlockEnds(size_t first) noexcept {
+    // Insertion reserves room before changing the owners. Removal only shrinks the index.
+    owner_block_ends.resize((owners.size() + OwnerBlockSize - 1) / OwnerBlockSize);
+    for (size_t block = first / OwnerBlockSize; block < owner_block_ends.size(); ++block) {
+        const size_t begin = block * OwnerBlockSize;
+        const size_t end = (std::min)(begin + OwnerBlockSize, owners.size());
+        u64 max_end = 0;
+        for (size_t i = begin; i < end; ++i) {
+            max_end = (std::max)(max_end, owners[i]->page_end);
+        }
+        // The prefix can stop the search. The local maximum skips interior blocks even when one
+        // large owner in an earlier block still overlaps the query.
+        const u64 prior_end = block != 0 ? owner_block_ends[block - 1].prefix_max_end : 0;
+        owner_block_ends[block] = {max_end, (std::max)(max_end, prior_end)};
     }
 }
 
@@ -167,8 +183,20 @@ u64 PageTrackerState::Register(u64 page_begin, u64 page_end, bool armed) {
                                            [](u64 page, const std::unique_ptr<Owner>& other) {
                                                return page < other->page_begin;
                                            });
-    owners.insert(position, std::move(owner));
-    max_pages = (std::max)(max_pages, pages);
+    const size_t first = static_cast<size_t>(position - owners.begin());
+    if (owners.size() % OwnerBlockSize == 0 &&
+        owner_block_ends.size() == owner_block_ends.capacity()) {
+        owner_block_ends.reserve(owner_block_ends.size() * 2 + 1);
+    }
+    // Complete the allocating operations before publishing the owner in the sorted index.
+    if (owners.size() == owners.capacity()) {
+        const size_t size = owners.size();
+        const size_t doubled = size + (std::min)(size, owners.max_size() - size);
+        owners.reserve((std::max)(size + 1, doubled));
+    }
+    owners_by_id.emplace(id, owner.get());
+    owners.insert(owners.begin() + first, std::move(owner));
+    RebuildOwnerBlockEnds(first);
     owner_count.fetch_add(1, std::memory_order_release);
     if (armed) {
         RunEmitter emitter{sink};
@@ -186,9 +214,11 @@ void PageTrackerState::Unregister(u64 id) {
     if (it == owners.end()) {
         return;
     }
+    const size_t first = static_cast<size_t>(it - owners.begin());
     const std::unique_ptr<Owner> owner = std::move(*it);
     owners.erase(it);
-    RecomputeMaxPages();
+    owners_by_id.erase(id);
+    RebuildOwnerBlockEnds(first);
     access_pages.fetch_sub(owner->access.Size(), std::memory_order_release);
     owner_count.fetch_sub(1, std::memory_order_release);
     RunEmitter emitter{sink};
@@ -332,6 +362,17 @@ std::shared_ptr<const std::atomic<u64>> PageTrackerState::WriteEpoch(u64 id) con
     return owner != nullptr ? owner->epoch : nullptr;
 }
 
+bool PageTrackerState::WatchWriteMask(u64 id, std::shared_ptr<std::atomic<u64>> mask, u64 bit) {
+    Owner* const owner = Find(id);
+    if (!owner || !mask || !std::has_single_bit(bit) ||
+        (owner->watched_mask && (owner->watched_mask != mask || owner->watched_bit != bit))) {
+        return false;
+    }
+    owner->watched_mask = std::move(mask);
+    owner->watched_bit = bit;
+    return true;
+}
+
 void PageTrackerState::SetAccessCallback(u64 id, AccessCallback callback) {
     Owner* const owner = Find(id);
     if (owner == nullptr) {
@@ -442,8 +483,7 @@ bool PageTrackerState::OnWrite(u64 page_begin, u64 page_end) {
             const u64 index = page - owner.page_begin;
             if (TestBit(owner.armed, index) && !TestBit(owner.dirty, index)) {
                 SetBit(owner.dirty, index);
-                ++owner.dirty_count;
-                owner.epoch->fetch_add(1, std::memory_order_release);
+                owner.NoteWrite();
                 changed = true;
             }
         });
@@ -504,8 +544,7 @@ void PageTrackerState::OnRemap(u64 page_begin, u64 page_end, bool mapped) {
                 ClearBit(owner.device, index);
                 if (TestBit(owner.armed, index) && !TestBit(owner.dirty, index)) {
                     SetBit(owner.dirty, index);
-                    ++owner.dirty_count;
-                    owner.epoch->fetch_add(1, std::memory_order_release);
+                    owner.NoteWrite();
                 }
             });
             if (mapped) {

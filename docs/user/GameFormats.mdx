@@ -93,7 +93,9 @@ For metadata, `--edit-nup <file.nup>` can be combined with `--nup-name`, `--nup-
 
 On Android, open a NUP game's properties and use **NUP tools**: extract the archive into a folder next to itself, edit the title, publisher and display version, or pack a dump folder into a `.nup` next to that folder. A progress dialog follows the operation and can cancel it. The tools write real folders, so a game that lives on a storage provider without a filesystem path is rejected with a message instead of being copied first.
 
-`.nx` archives open as games on desktop and on Android. Converting a game to `.nx` stays a desktop action, from the game list's **Convert to NX...** entry (grouped under **Convert ROM** when the game also offers a NUP conversion).
+`.nx` archives open as games on desktop and on Android. Converting a game to `.nx` stays a desktop action, from the game list's **Convert to NX...** entry (grouped under **Convert ROM** when the game also offers a NUP conversion). **Manage NX Archive** in the same menu adds or removes updates and DLC, and **Edit Title and Icon...** changes the archive's name, publisher and icon in place.
+
+The NX tools run the bundled nxformat library. Windows builds that load it at run time ship `nxformat.dll` next to the executable; if it is missing, the tools say so and the rest of the emulator keeps working.
 
 </TabItem>
 </Tabs>

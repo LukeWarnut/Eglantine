@@ -34,9 +34,11 @@
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ampere/control_flow.h"
 #include "shader_recompiler/frontend/ampere/instruction.h"
+#include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
 #include "shader_recompiler/frontend/ampere/program_capture.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/memory_manager.h"
+#include "video_core/mkw_wave_workaround.h"
 #include "video_core/pipeline_cache_backups.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_diag.h"
@@ -57,6 +59,23 @@ u64 NativeShaderHash(std::span<const u64> code) {
     return Common::CityHash64(reinterpret_cast<const char*>(code.data()),
                               code.size() * sizeof(u64)) ^
            0x4f554e4345000002ULL;
+}
+
+std::vector<u64> LayOutLoweredNativeCode(std::span<const u64> header,
+                                         std::span<const Shader::Ampere::Instruction> native,
+                                         Shader::Ampere::LoweredProgram& lowered) {
+    VideoCommon::ApplyMkwZeroDepthFallback(native, lowered);
+    std::vector<u64> code(header.begin(), header.end());
+    for (const u64 instruction : lowered.instructions) {
+        if ((code.size() * sizeof(u64)) % 32 == 0) {
+            code.push_back(0);
+        }
+        code.push_back(instruction);
+    }
+    code.push_back(0);
+    Shader::Ampere::AppendNativeRegisterRemaps(code, lowered.register_remaps);
+    Shader::Ampere::AppendNativeAddressMap(code, lowered.source_instruction_offsets);
+    return code;
 }
 
 static u64 MakeCbufKey(u32 index, u32 offset) {
@@ -236,8 +255,27 @@ u64 GenericEnvironment::ReadInstruction(u32 address) {
     return gpu_memory->Read<u64>(program_base + address);
 }
 
+u32 GenericEnvironment::TranslateProgramAddress(u32 address) const {
+    if (const auto translated = Shader::Ampere::NativeProgramAddress(code, address)) {
+        return *translated;
+    }
+    if (native_source_size || Shader::Ampere::HasNativeAddressMap(code)) {
+        throw Shader::RuntimeError("Invalid native indirect branch address {:#x}", address);
+    }
+    return address;
+}
+
 bool GenericEnvironment::IsNativeProgram() const {
-    return native_source_size != 0 || Shader::Ampere::HasNativeAmpereCode(code);
+    return native_source_size != 0 || Shader::Ampere::HasNativeAmpereCode(code) ||
+           Shader::Ampere::HasNativeAddressMap(code);
+}
+
+std::span<const Shader::Ampere::NativeRegisterRemap> GenericEnvironment::NativeRegisterRemaps()
+    const {
+    if (!register_remaps) {
+        register_remaps = Shader::Ampere::NativeRegisterRemaps(code);
+    }
+    return *register_remaps;
 }
 
 std::optional<Shader::Ampere::NativeAmpereView> GenericEnvironment::NativeAmpereProgram() const {
@@ -526,6 +564,9 @@ private:
 // environments built later for its pipelines receive that result instead of lowering again.
 void GenericEnvironment::InitializeNativeCode(std::shared_ptr<const LoweredNativeCode> lowered,
                                               u32 source_header_size, bool geometry) {
+    if (legacy_ampere_vertex && lowered && !lowered->native.empty()) {
+        lowered.reset();
+    }
     if (!lowered) {
         lowered = LowerNativeCode(source_header_size, geometry);
     }
@@ -655,9 +696,22 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
     result->branch_targets = std::move(analysis.branch_targets);
     std::array<u64, sizeof(sph) / sizeof(u64)> header;
     std::memcpy(header.data(), &sph, sizeof(sph));
-    result->code =
-        Shader::Ampere::PackNativeAmpereCode(header, native, opts, result->uses_async_copy);
-    result->native = std::move(native);
+    if (legacy_ampere_vertex) {
+        // Large direct vertex translations can make NVIDIA emit faulting machine code. Keep the
+        // vertex stage on the established Maxwell lowering; other stages use the direct frontend.
+        auto lowered = Shader::Ampere::LowerToMaxwell(native, opts);
+        if (!lowered) {
+            throw Shader::RuntimeError("Legacy native shader lowering failed at {:#x}: {}",
+                                       program_base + lowered.error_offset, lowered.error);
+        }
+        result->texture_bound = lowered.required_texture_buffer;
+        result->source_size = native_header_size + lowered.source_size;
+        result->code = LayOutLoweredNativeCode(header, native, lowered);
+    } else {
+        result->code =
+            Shader::Ampere::PackNativeAmpereCode(header, native, opts, result->uses_async_copy);
+        result->native = std::move(native);
+    }
     // What Analyze returns for this program once the environment holds the code.
     const u64 shader_hash = NativeShaderHash(result->code);
     if (VideoCommon::Nx2Diag::Active()) {
@@ -703,7 +757,8 @@ GraphicsEnvironment::GraphicsEnvironment(Tegra::Engines::Maxwell3D& maxwell3d_,
                                          Tegra::MemoryManager& gpu_memory_,
                                          Maxwell::ShaderType program, GPUVAddr program_base_,
                                          u32 start_address_,
-                                         std::shared_ptr<const LoweredNativeCode> lowered_native_)
+                                         std::shared_ptr<const LoweredNativeCode> lowered_native_,
+                                         bool legacy_vertex_)
     : GenericEnvironment{gpu_memory_, program_base_, start_address_}, maxwell3d{&maxwell3d_} {
     gpu_memory->ReadBlock(program_base + start_address, &sph, sizeof(sph));
     initial_offset = sizeof(sph);
@@ -785,6 +840,7 @@ GraphicsEnvironment::GraphicsEnvironment(Tegra::Engines::Maxwell3D& maxwell3d_,
         }
     }
     if (native) {
+        legacy_ampere_vertex = stage == Shader::Stage::VertexB && legacy_vertex_;
         InitializeNativeCode(std::move(lowered_native_), 128, geometry);
     }
     const u64 local_size{sph.LocalMemorySize()};
@@ -1178,15 +1234,33 @@ void FileEnvironment::Deserialize(std::ifstream& file, bool with_mesh_state, u64
         }
     }
     // Native programs fold bank 1 reads as they did when they were built.
-    is_proprietary_driver = texture_bound == 2 || unpacked_native.has_value();
+    is_proprietary_driver = texture_bound == 2 || unpacked_native.has_value() ||
+                            Shader::Ampere::HasNativeAddressMap(code);
 }
 
 void FileEnvironment::Dump(u64 pipeline_hash, u64 shader_hash) {
     DumpImpl(pipeline_hash, shader_hash, code, read_highest, read_lowest, initial_offset, stage);
 }
 
+u32 FileEnvironment::TranslateProgramAddress(u32 address) const {
+    if (const auto translated = Shader::Ampere::NativeProgramAddress(code, address)) {
+        return *translated;
+    }
+    if (Shader::Ampere::HasNativeAddressMap(code)) {
+        throw Shader::RuntimeError("Invalid cached native indirect branch address {:#x}", address);
+    }
+    return address;
+}
+
 bool FileEnvironment::IsNativeProgram() const {
-    return unpacked_native.has_value();
+    return unpacked_native.has_value() || Shader::Ampere::HasNativeAddressMap(code);
+}
+
+std::span<const Shader::Ampere::NativeRegisterRemap> FileEnvironment::NativeRegisterRemaps() const {
+    if (!register_remaps) {
+        register_remaps = Shader::Ampere::NativeRegisterRemaps(code);
+    }
+    return *register_remaps;
 }
 
 std::optional<Shader::Ampere::NativeAmpereView> FileEnvironment::NativeAmpereProgram() const {

@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "common/boot_counter.h"
+#include "common/container/unordered_map.h"
 #include "common/logging.h"
 #include "video_core/nvn/guest_layouts.h"
 #include "video_core/nvn/recorder.h"
@@ -157,6 +158,16 @@ public:
         T* object = slot.object.load(std::memory_order_acquire);
         // A slot freed and reused between the generation check and the load holds another object.
         return object && object->serial == serial ? object : nullptr;
+    }
+
+    template <typename Fn>
+    bool TryWithLive(u64 serial, Fn&& fn) {
+        const std::unique_lock lock{mutex, std::try_to_lock};
+        if (!lock.owns_lock()) {
+            return false;
+        }
+        T* object = Get(serial);
+        return object && fn(*object);
     }
 
     void Free(u64 serial) {
@@ -303,6 +314,25 @@ struct Action {
     u32 d = 0;    ///< signal value / report value
 };
 
+class RecordedWordPool {
+public:
+    [[nodiscard]] static bool Fits(size_t capacity) {
+        return capacity >= MIN_WORDS && capacity <= MAX_WORDS;
+    }
+    [[nodiscard]] std::vector<u64> TryTake(size_t required, size_t limit);
+    void TryPut(std::vector<u64>& words) noexcept;
+
+private:
+    static constexpr size_t MIN_WORDS = (64 * 1024) / sizeof(u64);
+    static constexpr size_t MAX_WORDS = (12 * 1024 * 1024) / sizeof(u64);
+    static constexpr size_t MAX_IDLE_WORDS = (16 * 1024 * 1024) / sizeof(u64);
+
+    std::mutex mutex;
+    std::array<std::vector<u64>, MAX_IDLE_WORDS / MIN_WORDS> idle;
+    size_t idle_count = 0;
+    size_t idle_words = 0;
+};
+
 /// An ended recording: immutable.
 struct List {
     std::vector<u64> words;
@@ -340,6 +370,7 @@ struct CommandBufferObject : Object {
     u8 recording = 0; ///< 0 none, 1 recording, 2 recording without a record yet
     std::vector<std::pair<u64, u64>> pieces;
     std::vector<u64> words;
+    size_t last_record{}; ///< word index of the last record when words is nonempty
     std::vector<u64> refs; ///< references taken on this open recording (may hold duplicates)
     std::array<u64, 256> ref_cache{};
     std::vector<Action> actions;
@@ -482,13 +513,19 @@ struct Recorder::Impl {
     struct Pending {
         u64 seq;
         std::vector<Action> actions;
+        u64 finish_predecessor{};
+        bool finish_marker{};
+        bool finish_ready{};
     };
     std::mutex completion_mutex;
     std::condition_variable completion_cv;
+    std::condition_variable queue_finish_cv;
+    u32 native_queue_finish_waiters{}; ///< Guarded by completion_mutex.
     /// Serializes the read-modify-write of event ADD signals (CPU thread vs completion thread).
     std::mutex event_mutex;
     std::mutex observer_mutex;
     std::function<void(u64)> completion_observer;
+    std::function<void(u64)> queue_finish_observer;
     std::deque<Pending> pending;
     std::atomic<u64> completed_seq{0};
 
@@ -524,7 +561,10 @@ struct Recorder::Impl {
     // Handle -> recorded list
     std::mutex lists_mutex;
     std::map<u64, ListEntry> lists;
-    std::unordered_map<u64, ListEntry*> lists_by_handle;
+    // Entries live in the ordered map. Expand resolves thousands of handles per frame,
+    // so keep its point lookup index contiguous.
+    Common::unordered_map<u64, ListEntry*> lists_by_handle;
+    const std::shared_ptr<RecordedWordPool> recorded_word_pool;
     /// Synthetic lists by last use (stamp -> handle): the least recently submitted goes first when
     /// the cap is reached.
     std::map<u64, u64> synthetic_lru;
@@ -594,6 +634,8 @@ struct Recorder::Impl {
     u64 SubmitInternal(QueueObject& queue, std::vector<u64>&& list_words,
                        std::vector<Action>&& actions, std::vector<u64>&& refs);
     void OnComplete(u64 seq);
+    void OnQueueFinish(u64 seq);
+    [[nodiscard]] bool QueueFinishReadyLocked(u64 seq) const;
     void ApplyAction(const Action& action);
 
     // ---- command buffers ---------------------------------------------------------------------
@@ -603,6 +645,8 @@ struct Recorder::Impl {
     void NewSyntheticSegment(CommandBufferObject& cb, u64 needed);
     /// Reserves a record; returns a pointer to its header word (valid until the next call).
     u64* AllocRecord(CommandBufferObject& cb, Op op, u16 flags, u32 payload_bytes, u32 keep);
+    void RecordScalar(CommandBufferObject& cb, ScalarCommand command,
+                      const std::array<s32, 4>& values);
     void InsertList(u64 handle, const std::vector<std::pair<u64, u64>>& ranges,
                     std::shared_ptr<const List> list);
 

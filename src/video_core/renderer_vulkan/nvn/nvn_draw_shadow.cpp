@@ -42,6 +42,7 @@
 // (vk_memory.c: VRAM mirror of buffer-bound pools, write-back merge).
 
 #include <algorithm>
+#include <bit>
 
 #include <fmt/format.h>
 
@@ -565,16 +566,17 @@ void DrawContext::PrefetchMirrors() {
     if (!impl.ubo_mirror && (impl.vtxcov & (VTXCOV_INPASS | VTXCOV_SHADER_WRITES)) == 0) {
         return;
     }
-    for (const auto& entry : impl.vram_prefetch_mirrors) {
-        if (entry.write_epoch != nullptr &&
-            entry.write_epoch->load(std::memory_order_acquire) == entry.mirror->epoch_clean &&
-            !entry.mirror->wanted_dirty) {
-            continue;
-        }
-        mirror_runs.clear();
-        impl.MirrorTakeStaleWanted(*entry.pool, mirror_runs);
-        for (const auto& [begin, end] : mirror_runs) {
-            mirror_copies.push_back({entry.pool, begin, end});
+    const auto* const memory = impl.guest.load(std::memory_order_acquire);
+    for (const auto& group : impl.vram_prefetch_mirrors) {
+        u64 pending = group->pending.Drain(group->tracker == memory);
+        while (pending != 0) {
+            Pool* const pool = group->pools[std::countr_zero(pending)];
+            pending &= pending - 1;
+            mirror_runs.clear();
+            impl.MirrorTakeStaleWanted(*pool, mirror_runs);
+            for (const auto& [begin, end] : mirror_runs) {
+                mirror_copies.push_back({pool, begin, end});
+            }
         }
     }
     // Before the barrier flush of the pass begin: its barrier orders the copies before the draws'

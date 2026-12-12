@@ -222,9 +222,19 @@ jobs:
       - name: Build
         shell: bash
         run: |
+          set -o pipefail
           ccache --zero-stats
-          cmake --build build/release --target yuzu yuzu-cmd --parallel
-          ccache --show-stats -vv
+          status=0
+          rm -f build.log
+          cmake --build build/release --target yuzu yuzu-cmd --parallel 2>&1 | tee build.log || status=$?
+          ccache --show-stats -vv || true
+          if [ "$status" -eq 0 ]; then rm -f build.log; fi
+          exit "$status"
+
+      - name: Report build errors
+        if: failure()
+        shell: bash
+        run: bash tools/ci/annotate-build-errors.sh build.log
 
       # Plain tar.gz with the two programs. GitHub artifacts drop the executable bit, so a tar is
       # what keeps it. This one is not self-contained: it needs Qt 6 and the usual libraries
@@ -272,10 +282,12 @@ jobs:
           # Embedded in the AppImage metadata: the version label of this build.
           export LDAI_VERSION="$VERSION_LABEL"
           # Stable builds name their update feed (AppImageUpdate, Gear Lever, Shelly): the latest
-          # GitHub release, whose .zsync release.yml makes. Daily, branch and rc builds are all
-          # pre-releases with the same asset names, so no feed can tell them apart; they get none.
+          # GitHub release, whose .zsync release.yml makes. The release tag sits between the name
+          # and platform, so the wildcard matches whatever version is newest. Daily, branch and rc
+          # builds are pre-releases with the same asset names, so no feed can tell them apart; they
+          # get none.
           if [ "$RELEASE" = true ] && [[ "$TAG" != *-rc* ]]; then
-            export LDAI_UPDATE_INFORMATION="gh-releases-zsync|${GITHUB_REPOSITORY%%/*}|${GITHUB_REPOSITORY#*/}|latest|eglantine-${PLATFORM}.AppImage.zsync"
+            export LDAI_UPDATE_INFORMATION="gh-releases-zsync|${GITHUB_REPOSITORY%%/*}|${GITHUB_REPOSITORY#*/}|latest|eglantine_*-${PLATFORM}.AppImage.zsync"
           fi
           export LDAI_OUTPUT="eglantine-${SHA}-${PLATFORM}.AppImage"
           export OUTPUT="$LDAI_OUTPUT"

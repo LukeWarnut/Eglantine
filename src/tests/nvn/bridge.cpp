@@ -1,14 +1,18 @@
 // SPDX-FileCopyrightText: Copyright 2026 Vortex727 (FUKKO)
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -16,6 +20,15 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#if defined(ARCHITECTURE_x86_64)
+#include "core/arm/dynarmic/nvn_scalar_svc.h"
+#include "core/hle/nvn/function_table.h"
+#include "core/hle/nvn/hle_runtime.h"
+#include "dynarmic/interface/A64/config.h"
+#include "video_core/nvn/sink.h"
+#endif
 
 #include "common/common_funcs.h"
 #include "common/game_ids.h"
@@ -314,6 +327,12 @@ TEST_CASE("NVN bridge: thunk slot words", "[nvn][bridge]") {
     REQUIRE(first[2] == 0xD61F0200u); // br x16
     REQUIRE(first[3] == 0xD4200000u); // brk #0
 
+    const auto direct = Thunk::DirectSlotWords(0);
+    CHECK(direct[0] == first[0]);
+    CHECK(direct[1] == 0xD65F03C0u); // ret
+    CHECK(direct[2] == Thunk::Brk0);
+    CHECK(direct[3] == Thunk::Brk0);
+
     const auto last = Thunk::SlotWords(Thunk::ReturnSlot);
     REQUIRE(last[0] == (0xD4000001u | ((0x8000u + 2047u) << 5)));
 
@@ -585,6 +604,7 @@ TEST_CASE("NVN bridge: PrepareSdk hooks the sdk exports", "[nvn][bridge]") {
     std::array<u32, 4> words{};
     std::memcpy(words.data(), fx.image.data() + SyntheticRegionOffset, sizeof(words));
     REQUIRE(words == Thunk::SlotWords(0));
+    CHECK(words == fx.bridge->SlotCode(0));
 
     const u32 bootstrap = FindSlot(*fx.bridge, "nvnBootstrapLoader");
     u64 target{};
@@ -800,6 +820,21 @@ TEST_CASE("NVN bridge: census rows and TSV formatting", "[nvn][bridge]") {
     std::stringstream content;
     content << in.rdbuf();
     REQUIRE(content.str().starts_with("name\tcalls\tcalls_per_frame\n_ZN2nv9InitCheckEv\t5\t0.5000\n"));
+}
+
+TEST_CASE("NVN render entry requires a bootstrap or proc-address hook", "[nvn][bridge]") {
+    Config config;
+    config.hle = true;
+    SECTION("initialization observer alone") {
+        BridgeFixture fx{config, "observer-only", {{"_ZN2nv18InitializeGraphicsEPvm", 0x1200}}};
+        CHECK(fx.hooks == 1);
+        CHECK_FALSE(fx.bridge->IsRenderEntryReady());
+    }
+    SECTION("proc-address entry") {
+        BridgeFixture fx{config, "proc-only", {{"nvnDeviceGetProcAddress", 0x1200}}};
+        CHECK(fx.hooks == 1);
+        CHECK(fx.bridge->IsRenderEntryReady());
+    }
 }
 
 TEST_CASE("NVN bridge: HLE bootstrap hands out HLE thunks", "[nvn][bridge]") {
@@ -1187,3 +1222,540 @@ TEST_CASE("NVN bridge: output directory and call counting switches", "[nvn][brid
 }
 
 } // namespace
+#if defined(ARCHITECTURE_x86_64)
+namespace {
+using namespace VideoCommon::Nvn;
+using Dynarmic::HaltReason;
+
+constexpr u64 ScalarCaller = 0x4000;
+constexpr u64 ScalarForeignThunk = 0x5000;
+constexpr u64 ScalarBuffer = 0x1000;
+constexpr u64 ScalarQueue = 0x1100;
+constexpr u16 FinishSvc = 42;
+constexpr HaltReason StockExit = HaltReason::UserDefined1;
+constexpr HaltReason FinishExit = HaltReason::UserDefined2;
+constexpr HaltReason PendingInterrupt = HaltReason::UserDefined3;
+
+class ScalarMemory final : public GuestMemory {
+public:
+    u8* Pointer(u64 va) override {
+        return va >= ScalarBuffer && va - ScalarBuffer < bytes.size()
+                   ? bytes.data() + (va - ScalarBuffer)
+                   : nullptr;
+    }
+    bool Read(u64 va, void* dst, size_t size) override {
+        if (const auto* src = Pointer(va); src && size <= bytes.size() - (src - bytes.data())) {
+            std::memcpy(dst, src, size);
+            return true;
+        }
+        return false;
+    }
+    bool Write(u64 va, const void* src, size_t size) override {
+        if (auto* dst = Pointer(va); dst && size <= bytes.size() - (dst - bytes.data())) {
+            std::memcpy(dst, src, size);
+            return true;
+        }
+        return false;
+    }
+    bool TryReadNormalPage(u64 va, void* dst, size_t size) override {
+        return !deny_fast_read && Read(va, dst, size);
+    }
+
+    bool deny_fast_read{};
+    std::array<u8, 4096> bytes{};
+};
+
+class ScalarSink final : public Sink {
+public:
+    void SetGuestMemory(GuestMemory*) override {}
+    void CreatePool(const PoolDesc&) override {}
+    void CreateTexture(const TextureDesc&) override {}
+    void CreateSampler(const SamplerDesc&) override {}
+    void CreateProgram(const ProgramDesc&) override {}
+    void Destroy(u64) override {}
+    void Present(const PresentRequest&) override {}
+    void NotifyEventCpu(u64, EventCpuChange, u32) override {}
+    bool Wait(u64, std::chrono::nanoseconds) override {
+        return true;
+    }
+    void SetCompletionCallback(std::function<void(u64)>) override {}
+    void Submit(Submission&& submission) override {
+        submitted = std::move(submission);
+    }
+
+    Submission submitted{};
+};
+
+TEST_CASE("NVN fast texture handle follows the SDK ABI and keeps counting thunks intact",
+          "[nvn][nvn-scalar]") {
+    const bool census = GENERATE(false, true);
+    BridgeFixture fx{Config{.census = census, .hle = true}, "scalar-handle", {}};
+    fx.bridge->SetFunctionNames(Core::NvnHle::FunctionNames());
+    fx.bridge->SetBackendProbe(&BackendAvailable);
+    Core::NvnHle::Hle::Registry registry{fx.bridge.get()};
+    Core::NvnHle::Hle::RegisterDeviceFunctions(registry);
+    fx.image = MakeSdkImage(BridgeFixture::DefaultSymbols());
+    fx.bridge->PrepareSdk({fx.image, SyntheticRegionOffset, LoadBase, "synthetic"});
+    fx.bridge->Activate(&fx.owner, RegionBase, TitleId);
+    fx.port.PutString(NamePointer, "nvnDeviceGetTextureHandle");
+    fx.port.ctx.r[0] = NamePointer;
+    REQUIRE(fx.Call(FindSlot(*fx.bridge, "nvnBootstrapLoader")));
+    const u64 thunk = fx.port.ctx.r[0];
+    REQUIRE(thunk >= RegionBase);
+    const u32 slot = static_cast<u32>((thunk - RegionBase) / Thunk::SlotBytes);
+    REQUIRE(slot < Thunk::ReturnSlot);
+    std::array<u32, 4> code{};
+    std::memcpy(code.data(), fx.image.data() + SyntheticRegionOffset + Thunk::SlotOffset(slot),
+                sizeof(code));
+    REQUIRE(code == fx.bridge->SlotCode(slot));
+    if (census || !Bridge::ScalarEnabled()) {
+        CHECK(code == Thunk::SlotWords(slot));
+        return;
+    }
+    REQUIRE(code == Thunk::DirectSlotWords(slot));
+    ScalarMemory memory;
+    ScalarSink sink;
+    VideoCommon::Nvn::Recorder recorder{memory, sink};
+    u64 x0 = 0xCAFE;
+    const auto invoke = [&](u64 texture, u64 sampler) {
+        return fx.bridge->TryDispatchScalar(&fx.owner, Thunk::SvcBase + slot, thunk + sizeof(u32),
+                                            recorder, x0, {texture, sampler});
+    };
+    CHECK_FALSE(invoke(0, 0x123));
+    CHECK(x0 == 0xCAFE);
+    REQUIRE(invoke(0xDEADBEEF00000012, 0xBAADF00D00000345));
+    CHECK(x0 == 0x34500012);
+    REQUIRE(invoke(0xFFFFFFFE, 1));
+    CHECK(x0 == 0xFFFFFFFFFFFFFFFE);
+    REQUIRE(invoke(8, 0xFFFFFFFF));
+    CHECK(x0 == 0xFFFFFFFFFFF00008);
+}
+
+class ScalarJit;
+thread_local ScalarJit* scalar_fixture{};
+
+class ScalarJit final : public Dynarmic::A64::UserCallbacks {
+public:
+    explicit ScalarJit(ScalarCommand command = ScalarCommand::Viewport, bool census = false)
+        : fx{Config{.census = census, .hle = true}, "dynarmic-scalar"}, recorder{memory, sink},
+          jit{JitConfig(this)} {
+        fixture_owner = &fx.owner;
+        fx.bridge->SetBackendProbe(&BackendAvailable);
+        Core::NvnHle::Hle::Registry registry{nullptr};
+        Core::NvnHle::Hle::RegisterCommandBufferBindFunctions(registry);
+        handler = Core::NvnHle::Hle::Registry::Find(command == ScalarCommand::Viewport
+                                                       ? "nvnCommandBufferSetViewport"
+                                                       : "nvnCommandBufferSetScissor");
+        REQUIRE(handler);
+        using Registry = Core::NvnHle::Hle::Registry;
+        fx.bridge->RegisterHle(1, &StockBody, command == ScalarCommand::Viewport
+                ? &Registry::Record<ScalarCommand::Viewport> : &Registry::Record<ScalarCommand::Scissor>);
+        fx.port.PutString(NamePointer, "nvnFoo");
+        fx.port.ctx.r[0] = NamePointer;
+        REQUIRE(fx.Call(FindSlot(*fx.bridge, "nvnBootstrapLoader")));
+        thunk = fx.port.ctx.r[0];
+        REQUIRE(thunk >= RegionBase);
+        const u32 slot = static_cast<u32>((thunk - RegionBase) / Thunk::SlotBytes);
+        svc = Thunk::SvcBase + slot;
+        thunk_code = Thunk::SlotWords(slot);
+        foreign_code = thunk_code;
+        REQUIRE(recorder.CommandBufferInitialize(ScalarBuffer));
+        REQUIRE(recorder.QueueInitialize(ScalarQueue));
+    }
+
+    ~ScalarJit() override {
+        scalar_fixture = nullptr;
+    }
+
+    void Reserve(size_t count) {
+        recorder.AddCommandMemory(ScalarBuffer, 0, 0, (count + 2) * 32);
+        recorder.BeginRecording(ScalarBuffer);
+        for (size_t i = 0; i < count; ++i) {
+            recorder.RecordScalar(ScalarCommand::Scissor, ScalarBuffer, {0, 0, 1, 1});
+        }
+        // Starting another list discards the priming records and retains its capacity.
+        recorder.AddCommandMemory(ScalarBuffer, 0, 0, (count + 2) * 32);
+        recorder.BeginRecording(ScalarBuffer);
+    }
+
+    void Start(u32 count, u64 target, u64 cmd = ScalarBuffer) {
+        scalar_fixture = this;
+        std::array<u64, 31> regs{};
+        std::array<Dynarmic::A64::Vector, 32> vectors{};
+        for (size_t i = 0; i < regs.size(); ++i) {
+            regs[i] = 0xC001D00D00000000 + i;
+        }
+        for (size_t i = 0; i < vectors.size(); ++i) {
+            vectors[i] = {0xF000000000000000 + i, 0x1111111111111111 + i};
+        }
+        regs[0] = cmd;
+        regs[1] = 0xA5A5A5A5FFFFFFF9;
+        regs[2] = 0x5A5A5A5A00000003;
+        regs[3] = 0xB6B6B6B601000000;
+        regs[4] = 0xC7C7C7C700000011;
+        regs[16] = target;
+        regs[25] = count;
+        jit.SetRegisters(regs);
+        jit.SetVectors(vectors);
+        jit.SetSP(0x7000);
+        jit.SetFpcr(1 << 22); // round toward +infinity
+        jit.SetFpsr(1 << 27);
+        jit.SetPstate(0xA0000000);
+        jit.SetPC(ScalarCaller);
+    }
+
+    HaltReason RunToExit() {
+        while (true) {
+            const auto halt = RunOnce();
+            if (halt != StockExit) {
+                return halt;
+            }
+            ++exits;
+            auto& ctx = fx.port.ctx;
+            auto registers = jit.GetRegisters();
+            std::copy_n(registers.begin(), 29, ctx.r.begin());
+            ctx.fp = registers[29];
+            ctx.lr = registers[30];
+            ctx.sp = jit.GetSP();
+            ctx.pc = jit.GetPC();
+            ctx.pstate = jit.GetPstate();
+            ctx.v = jit.GetVectors();
+            ctx.fpcr = jit.GetFpcr();
+            ctx.fpsr = jit.GetFpsr();
+            if (!fx.bridge->Dispatch(&fx.system, fx.port, fixture_owner, last_svc)) {
+                return halt;
+            }
+            std::copy_n(ctx.r.begin(), 29, registers.begin());
+            registers[29] = ctx.fp;
+            registers[30] = ctx.lr;
+            jit.SetRegisters(registers);
+            jit.SetSP(ctx.sp);
+            jit.SetPC(ctx.pc);
+            jit.SetPstate(ctx.pstate);
+            jit.SetVectors(ctx.v);
+            jit.SetFpcr(ctx.fpcr);
+            jit.SetFpsr(ctx.fpsr);
+            jit.ClearExclusiveState();
+        }
+    }
+
+    HaltReason RunOnce() {
+        if (!model_core_lock) {
+            return jit.Run();
+        }
+        {
+            const std::scoped_lock lock{core_guard};
+        }
+        const auto halt = jit.Run();
+        {
+            const std::scoped_lock lock{core_guard};
+        }
+        return halt;
+    }
+
+    std::optional<u32> MemoryReadCode(u64 pc) override {
+        static constexpr std::array<u32, 4> caller_code{
+            0xD63F0200, // blr x16
+            0x71000739, // subs w25, w25, #1
+            0x54FFFFC1, // b.ne ScalarCaller
+            Thunk::EncodeSvc(FinishSvc),
+        };
+        if (pc >= ScalarCaller && pc - ScalarCaller < sizeof(caller_code)) {
+            return caller_code[(pc - ScalarCaller) / sizeof(u32)];
+        }
+        if (pc >= thunk && pc - thunk < sizeof(thunk_code)) {
+            return thunk_code[(pc - thunk) / sizeof(u32)];
+        }
+        if (pc >= ScalarForeignThunk && pc - ScalarForeignThunk < sizeof(foreign_code)) {
+            return foreign_code[(pc - ScalarForeignThunk) / sizeof(u32)];
+        }
+        return std::nullopt;
+    }
+    void CallSVC(u32 number) override {
+        last_svc = number;
+        if (number == FinishSvc) {
+            jit.HaltExecution(FinishExit);
+            return;
+        }
+        if (enabled && Core::TryNvnScalarSvc(
+                           jit, number,
+                           [&](u64 pc, auto& words) {
+                               if (pc == thunk) {
+                                   words = thunk_code;
+                                   return true;
+                               }
+                               if (pc == ScalarForeignThunk) {
+                                   words = foreign_code;
+                                   return true;
+                               }
+                               return false;
+                           },
+                           [&](u64 pc, u64& cmd, const std::array<u64, 4>& values) {
+                               return fx.bridge->TryDispatchScalar(fixture_owner, number, pc,
+                                                                   recorder, cmd, values);
+                           })) {
+            ++fast_calls;
+            if (interrupt) {
+                jit.HaltExecution(PendingInterrupt);
+            }
+            return;
+        }
+        jit.HaltExecution(StockExit);
+    }
+    void ExceptionRaised(u64, Dynarmic::A64::Exception) override {
+        jit.HaltExecution(HaltReason::MemoryAbort);
+    }
+    u64 MemoryRead(u64, size_t) override {
+        return 0;
+    }
+    Dynarmic::A64::Vector MemoryRead128(u64) override {
+        return {};
+    }
+    void MemoryWrite(u64, u64, size_t) override {}
+    void MemoryWrite128(u64, Dynarmic::A64::Vector) override {}
+    void AddTicks(u64) override {}
+    u64 GetTicksRemaining() override {
+        return 0;
+    }
+    u64 GetCNTPCT() override {
+        return 0;
+    }
+
+    static Dynarmic::A64::UserConfig JitConfig(ScalarJit* callbacks) {
+        Dynarmic::A64::UserConfig config{};
+        config.callbacks = callbacks;
+        config.enable_cycle_counting = false;
+        config.wall_clock_cntpct = true;
+        config.code_cache_size = 8 * 1024 * 1024;
+        return config;
+    }
+
+    static void StockBody(Core::System&, Context& ctx) {
+        auto& f = *scalar_fixture;
+        Core::NvnHle::Hle::Runtime::Instance().Run(ctx, f.memory, f.recorder, f.handler);
+    }
+
+    BridgeFixture fx;
+    ScalarMemory memory;
+    ScalarSink sink;
+    Recorder recorder;
+    Dynarmic::A64::Jit jit;
+    std::array<u32, 4> thunk_code{};
+    std::array<u32, 4> foreign_code{};
+    Core::NvnHle::Hle::Handler handler{};
+    const void* fixture_owner{};
+    u64 thunk{};
+    u32 svc{};
+    u32 last_svc{};
+    u32 fast_calls{};
+    u32 exits{};
+    bool enabled{};
+    bool interrupt{};
+    bool model_core_lock{};
+    std::mutex core_guard;
+};
+} // namespace
+
+TEST_CASE("NVN arithmetic texture thunk sign-extends both ids without leaving guest code",
+          "[nvn][dynarmic-fast-svc]") {
+    ScalarJit f;
+    f.thunk_code = Thunk::TextureHandleWords;
+    for (const u64 texture : {0ULL, 0x42ULL, 0x80000000ULL, 0x12345678FFFFFFFEULL}) {
+        for (const u64 sampler : {1ULL, 0x123400000007ULL, 0x80000000ULL, 0xFFFFFFFFULL}) {
+            f.Start(1, f.thunk);
+            f.jit.SetRegister(1, texture);
+            f.jit.SetRegister(2, sampler);
+            REQUIRE(f.jit.Run() == FinishExit);
+            const auto extend = [](u64 x) { return static_cast<u64>(static_cast<s32>(x)); };
+            CHECK(f.jit.GetRegister(0) == (extend(texture) | (extend(sampler) << 20)));
+            CHECK(f.jit.GetRegister(1) == texture);
+            CHECK(f.jit.GetRegister(2) == sampler);
+            CHECK(f.jit.GetRegister(30) == ScalarCaller + 4);
+        }
+    }
+    CHECK(f.exits == 0);
+    CHECK(f.fast_calls == 0);
+}
+
+TEST_CASE("Dynarmic scalar NVN SVC continues at LR and submits identical records",
+          "[nvn][dynarmic-fast-svc]") {
+    constexpr u32 count = 4096;
+    const auto command = GENERATE(ScalarCommand::Viewport, ScalarCommand::Scissor);
+    ScalarJit stock{command};
+    ScalarJit fast{command};
+    fast.enabled = true;
+    if (GENERATE(false, true)) {
+        fast.thunk_code = Thunk::DirectSlotWords(fast.svc - Thunk::SvcBase);
+    }
+    for (auto* f : {&stock, &fast}) {
+        f->Reserve(count);
+        f->Start(count, f->thunk);
+        REQUIRE(f->jit.Run() == (f->enabled ? FinishExit : StockExit));
+        if (!f->enabled) {
+            CHECK(f->jit.GetPC() == f->thunk + sizeof(u32));
+            // Re-enter through RunToExit from the first SVC.
+            f->Start(count, f->thunk);
+            REQUIRE(f->RunToExit() == FinishExit);
+        }
+        CHECK(f->jit.GetPC() == ScalarCaller + 16);
+        CHECK(f->jit.GetRegister(25) == 0);
+        const u64 handle = f->recorder.EndRecording(ScalarBuffer);
+        REQUIRE(handle);
+        REQUIRE(f->recorder.QueueSubmitCommands(ScalarQueue, std::array{handle}) == 1);
+        REQUIRE(f->sink.submitted.lists.size() == 1);
+    }
+    CHECK(stock.exits == count);
+    CHECK(fast.fast_calls == count);
+    CHECK(fast.exits == 0);
+    CHECK(stock.jit.GetRegisters() == fast.jit.GetRegisters());
+    CHECK(stock.jit.GetVectors() == fast.jit.GetVectors());
+    CHECK(stock.jit.GetPstate() == fast.jit.GetPstate());
+    CHECK(stock.jit.GetFpcr() == fast.jit.GetFpcr());
+    CHECK(stock.jit.GetFpsr() == fast.jit.GetFpsr());
+    CHECK(stock.jit.GetSP() == fast.jit.GetSP());
+    CHECK(stock.recorder.GetCommandMemoryUsed(ScalarBuffer) ==
+          fast.recorder.GetCommandMemoryUsed(ScalarBuffer));
+    CHECK(stock.recorder.Stats().records_recorded == fast.recorder.Stats().records_recorded);
+    CHECK(stock.sink.submitted.lists[0] == fast.sink.submitted.lists[0]);
+}
+
+TEST_CASE("Dynarmic scalar NVN SVC declines before recording and honors pending halt",
+          "[nvn][dynarmic-fast-svc]") {
+    ScalarJit f;
+    f.enabled = true;
+    f.Reserve(12);
+    auto dropped = f.recorder.Stats().records_dropped;
+    auto used = f.recorder.GetCommandMemoryUsed(ScalarBuffer);
+    SECTION("Disabled path leaves the stock PC") {
+        f.enabled = false;
+        f.Start(1, f.thunk);
+        REQUIRE(f.jit.Run() == StockExit);
+        CHECK(f.jit.GetPC() == f.thunk + sizeof(u32));
+    }
+    SECTION("Copied SVC at a foreign PC") {
+        f.Start(1, ScalarForeignThunk);
+        REQUIRE(f.jit.Run() == StockExit);
+        CHECK(f.jit.GetPC() == ScalarForeignThunk + sizeof(u32));
+    }
+    SECTION("Changed opcode in the thunk tail") {
+        f.thunk_code[2] = Thunk::Brk0;
+        f.Start(1, f.thunk);
+        REQUIRE(f.jit.Run() == StockExit);
+        CHECK(f.jit.GetPC() == f.thunk + sizeof(u32));
+    }
+    SECTION("Inexact viewport conversion in guest FP mode") {
+        f.Start(1, f.thunk);
+        f.jit.SetRegister(3, (1 << 24) + 1);
+        REQUIRE(f.jit.Run() == StockExit);
+        CHECK(f.jit.GetPC() == f.thunk + sizeof(u32));
+    }
+    SECTION("Unmapped or marked command buffer tag") {
+        f.Start(1, f.thunk);
+        f.memory.deny_fast_read = true;
+        REQUIRE(f.jit.Run() == StockExit);
+        CHECK(f.jit.GetPC() == f.thunk + sizeof(u32));
+    }
+    SECTION("Another process") {
+        f.Start(1, f.thunk);
+        f.fixture_owner = &f;
+        REQUIRE(f.jit.Run() == StockExit);
+        CHECK(f.jit.GetPC() == f.thunk + sizeof(u32));
+    }
+    SECTION("Stopped boot") {
+        f.Start(1, f.thunk);
+        f.fx.bridge->Stop();
+        REQUIRE(f.jit.Run() == StockExit);
+        CHECK(f.jit.GetPC() == f.thunk + sizeof(u32));
+    }
+    SECTION("Host vector growth") {
+        constexpr u64 other = ScalarBuffer + 0x200;
+        REQUIRE(f.recorder.CommandBufferInitialize(other));
+        f.recorder.AddCommandMemory(other, 0, 0, 4096);
+        f.recorder.BeginRecording(other);
+        f.Start(1, f.thunk, other);
+        REQUIRE(f.jit.Run() == StockExit);
+        CHECK(f.jit.GetPC() == f.thunk + sizeof(u32));
+        CHECK(f.recorder.GetCommandMemoryUsed(other) == 0);
+    }
+    SECTION("Command memory exhaustion") {
+        constexpr u64 pool = ScalarBuffer + 0x300;
+        REQUIRE(f.recorder.MemoryPoolInitialize(pool, ScalarBuffer + 0x800, 0x400, 0));
+        f.recorder.AddCommandMemory(ScalarBuffer, pool, 0, 64);
+        f.recorder.BeginRecording(ScalarBuffer);
+        REQUIRE(f.recorder.TryRecordScalar(ScalarCommand::Scissor, ScalarBuffer, {0, 0, 1, 1}));
+        REQUIRE(f.recorder.GetCommandMemoryFree(ScalarBuffer) == 32);
+        f.Start(1, f.thunk);
+        used = f.recorder.GetCommandMemoryUsed(ScalarBuffer);
+        REQUIRE(f.jit.Run() == StockExit);
+        CHECK(f.jit.GetPC() == f.thunk + sizeof(u32));
+    }
+    SECTION("Interrupt arriving during a successful call") {
+        f.interrupt = true;
+        f.Start(1, f.thunk);
+        REQUIRE(f.jit.Run() == PendingInterrupt);
+        CHECK(f.jit.GetPC() == ScalarCaller + sizeof(u32));
+        CHECK(f.jit.GetRegister(25) == 1);
+        CHECK(f.fast_calls == 1);
+        CHECK(f.recorder.GetCommandMemoryUsed(ScalarBuffer) == used + 32);
+        REQUIRE(f.jit.Run() == FinishExit);
+        CHECK(f.jit.GetRegister(25) == 0);
+        return;
+    }
+    CHECK(f.fast_calls == 0);
+    CHECK(f.recorder.GetCommandMemoryUsed(ScalarBuffer) == used);
+    CHECK(f.recorder.Stats().records_dropped == dropped);
+}
+TEST_CASE("Dynarmic NVN keeps census on the stock bridge", "[nvn][dynarmic-fast-svc]") {
+    ScalarJit f{ScalarCommand::Scissor, true};
+    f.enabled = true;
+    f.Reserve(1);
+    f.Start(1, f.thunk);
+    REQUIRE(f.RunToExit() == FinishExit);
+    CHECK(f.fast_calls == 0);
+    CHECK(f.exits == 1);
+    CHECK(f.fx.bridge->SlotCalls(f.svc - Thunk::SvcBase) == 1);
+}
+
+TEST_CASE("Dynarmic scalar NVN SVC microbenchmark", "[.][nvn][dynarmic-fast-svc-bench]") {
+    constexpr u32 count = 32768;
+    ScalarJit stock{ScalarCommand::Scissor};
+    ScalarJit fast{ScalarCommand::Scissor};
+    fast.enabled = true;
+    auto time_batch = [](ScalarJit& f) {
+        f.Reserve(count);
+        f.Start(1, f.thunk);
+        REQUIRE(f.RunToExit() == FinishExit);
+        f.Start(count - 1, f.thunk);
+        const auto start = std::chrono::steady_clock::now();
+        const auto reason = f.RunToExit();
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        REQUIRE(reason == FinishExit);
+        return std::chrono::duration<double, std::nano>(elapsed).count() / (count - 1);
+    };
+    for (bool model_core_lock : {false, true}) {
+        stock.model_core_lock = fast.model_core_lock = model_core_lock;
+        const auto exits = stock.exits;
+        const auto calls = fast.fast_calls;
+        std::array<double, 9> stock_times{};
+        std::array<double, 9> fast_times{};
+        for (size_t i = 0; i < stock_times.size(); ++i) {
+            if ((i & 1) == 0) {
+                stock_times[i] = time_batch(stock);
+                fast_times[i] = time_batch(fast);
+            } else {
+                fast_times[i] = time_batch(fast);
+                stock_times[i] = time_batch(stock);
+            }
+        }
+        CHECK(stock.exits - exits == count * stock_times.size());
+        CHECK(fast.fast_calls - calls == count * fast_times.size());
+        std::ranges::sort(stock_times);
+        std::ranges::sort(fast_times);
+        std::printf("%s: median ns/call, stock %.1f, fast %.1f (%zu paired batches)\n",
+                    model_core_lock ? "two modeled uncontended physical-core lock scopes"
+                                    : "JIT fixture",
+                    stock_times[stock_times.size() / 2], fast_times[fast_times.size() / 2],
+                    stock_times.size());
+    }
+}
+#endif

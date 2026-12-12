@@ -317,8 +317,8 @@ public:
         }
 
         // Miss: decompress without holding the lock, then publish and copy.
-        std::vector<u8> scratch = Decompress();
-        if (scratch.empty()) {
+        auto scratch = Decompress();
+        if (scratch.size() == 0) {
             return 0;
         }
         {
@@ -394,8 +394,8 @@ private:
 
         std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx{ZSTD_createDCtx(),
                                                                   &ZSTD_freeDCtx};
-        std::vector<u8> in_buffer(ZSTD_DStreamInSize());
-        std::vector<u8> out_buffer(ZSTD_DStreamOutSize());
+        Common::ScratchBuffer<u8> in_buffer(ZSTD_DStreamInSize());
+        Common::ScratchBuffer<u8> out_buffer(ZSTD_DStreamOutSize());
         u64 read = 0;
         u64 written = 0;
         bool frame_done = false;
@@ -431,16 +431,16 @@ private:
         }
     }
 
-    std::vector<u8> Decompress() const {
+    NupDecompressCache::Buffer Decompress() const {
         if (extent_size > backing->GetSize() || extent_offset > backing->GetSize() - extent_size) {
             return {};
         }
-        const auto compressed = backing->ReadBytes(static_cast<std::size_t>(extent_size),
-                                                   static_cast<std::size_t>(extent_offset));
-        if (compressed.size() != extent_size) {
+        Common::ScratchBuffer<u8> compressed(static_cast<std::size_t>(extent_size));
+        if (backing->Read(compressed.data(), compressed.size(),
+                          static_cast<std::size_t>(extent_offset)) != compressed.size()) {
             return {};
         }
-        std::vector<u8> out(static_cast<std::size_t>(uncompressed_size));
+        NupDecompressCache::Buffer out(static_cast<std::size_t>(uncompressed_size));
         const std::size_t result =
             ZSTD_decompress(out.data(), out.size(), compressed.data(), compressed.size());
         if (ZSTD_isError(result) || result != out.size()) {

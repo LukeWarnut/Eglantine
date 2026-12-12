@@ -21,7 +21,7 @@ namespace {
     return enabled;
 }
 
-[[nodiscard]] IR::FpControl MakeFpControl(u32 rnd_bits, bool ftz, bool allow_contract,
+[[nodiscard]] IR::FpControl MakeFpControl(u32 rnd_bits, bool ftz, bool strict_fp_contraction,
                                           bool dnz = false) {
     IR::FpRounding rounding = IR::FpRounding::RN;
     switch (rnd_bits & 3U) {
@@ -38,7 +38,8 @@ namespace {
         rounding = IR::FpRounding::RZ;
         break;
     }
-    const bool no_contract = !allow_contract || (rnd_bits & 3U) != 0U || StrictFpContraction();
+    const bool no_contract =
+        strict_fp_contraction || (rnd_bits & 3U) != 0U || StrictFpContraction();
     return IR::FpControl{
         .no_contraction = no_contract,
         .rounding = rounding,
@@ -60,7 +61,7 @@ void TranslatorVisitor::FFMA(const Instruction& insn) {
     const IR::F32 c = AluSourceF32(insn, 2U);
     const bool dnz = insn.Bits(76, 1) != 0U;
     const IR::FpControl control =
-        MakeFpControl(insn.Bits(78, 2), insn.Bits(80, 1) != 0U, true, dnz);
+        MakeFpControl(insn.Bits(78, 2), insn.Bits(80, 1) != 0U, strict_fp_contraction, dnz);
 
     IR::F32 result = ir.FPFma(a, b, c, control);
     if (dnz) {
@@ -88,7 +89,7 @@ void TranslatorVisitor::FMUL(const Instruction& insn) {
 
     const bool dnz = insn.Bits(76, 1) != 0U;
     const IR::FpControl control =
-        MakeFpControl(insn.Bits(78, 2), insn.Bits(80, 1) != 0U, true, dnz);
+        MakeFpControl(insn.Bits(78, 2), insn.Bits(80, 1) != 0U, strict_fp_contraction, dnz);
     IR::F32 result = ir.FPMul(a, b, control);
     if (dnz) {
         result = IR::F32{ir.Select(AnyZero(ir, a, b), ir.Imm32(0.0f), result)};
@@ -105,7 +106,8 @@ void TranslatorVisitor::FADD(const Instruction& insn) {
     const u32 b_which = (form == 2U || form == 3U || form == 7U) ? 2U : 1U;
     const IR::F32 a = AluSourceF32(insn, 0U);
     const IR::F32 b = AluSourceF32(insn, b_which);
-    const IR::FpControl control = MakeFpControl(insn.Bits(78, 2), insn.Bits(80, 1) != 0U, true);
+    const IR::FpControl control =
+        MakeFpControl(insn.Bits(78, 2), insn.Bits(80, 1) != 0U, strict_fp_contraction);
 
     IR::F32 result = ir.FPAdd(a, b, control);
     if (insn.Bits(77, 1) != 0U) {

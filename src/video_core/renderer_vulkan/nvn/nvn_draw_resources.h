@@ -367,7 +367,7 @@ struct DrawResources {
     /// Created by OpenCache (title known: disk cache on) or on first use (no disk cache).
     std::unique_ptr<PipelineCache> cache_instance;
     [[nodiscard]] PipelineCache& Cache();
-    void OpenCache(u64 title_id);
+    void OpenCache(u64 title_id, const std::array<u8, 32>& build_id);
     /// Thread-safe (the stats thread calls it): rows of the cache if it exists.
     void CollectCacheRows(std::vector<PipelineCache::Row>& rows);
     std::mutex cache_mutex;

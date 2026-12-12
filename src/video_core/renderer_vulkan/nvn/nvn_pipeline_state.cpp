@@ -1513,6 +1513,7 @@ TranslationSwitches CurrentTranslationSwitches() {
     if (scaling.active) {
         switches.resolution_up_scale = scaling.up_scale;
         switches.resolution_down_shift = scaling.down_shift;
+        switches.resolution_down_divisor = scaling.down_divisor;
         switches.resolution_up_factor_bits = std::bit_cast<u32>(scaling.up_factor);
         switches.resolution_down_factor_bits = std::bit_cast<u32>(scaling.down_factor);
     }
@@ -1586,6 +1587,9 @@ u64 HashTranslationSwitches(const TranslationSwitches& switches) {
         key += fmt::format(" scale={}/{}/{:08x}/{:08x}", switches.resolution_up_scale,
                            switches.resolution_down_shift, switches.resolution_up_factor_bits,
                            switches.resolution_down_factor_bits);
+        if (switches.resolution_down_divisor != 1) {
+            key += fmt::format(" divisor={}", switches.resolution_down_divisor);
+        }
     }
     // Only in the text for the titles whose tensor programs are lowered: other keys stay valid.
     if (switches.tensor_lowering != 0) {

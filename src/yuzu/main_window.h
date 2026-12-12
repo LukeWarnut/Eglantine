@@ -188,7 +188,6 @@ class MainWindow : public QMainWindow {
     static const int max_recent_files_item = 10;
 
 public:
-    void filterBarSetChecked(bool state);
     void UpdateUITheme();
     explicit MainWindow(bool has_broken_vulkan);
     ~MainWindow() override;
@@ -285,6 +284,7 @@ private:
 
     void ConnectWidgetEvents();
     void ConnectMenuEvents();
+    void InitializeMenuIcons();
     void UpdateMenuState();
 
     void SetupPrepareForSleep();
@@ -432,13 +432,13 @@ private slots:
     void OnGameListRefresh();
     void InitializeHotkeys();
     void ToggleFullscreen();
-    bool UsingExclusiveFullscreen();
     void ShowFullscreen();
     void HideFullscreen();
     void ToggleWindowMode();
     void ResetWindowSize(u32 width, u32 height);
+    void ResetWindowSizePhysical(u32 width, u32 height);
+    void FitWindowToDisplay();
     void ResetWindowSize720();
-    void ResetWindowSize900();
     void ResetWindowSize1080();
 
     void SetGameListMode(Settings::GameListMode mode);
@@ -447,7 +447,7 @@ private slots:
     void SetCarouselView();
 
     void SetGameIconSize(u32 size);
-    void CheckIconSize();
+    void SyncIconSizeActions();
     void ToggleShowGameName();
 
     void LaunchFirmwareApplet(u64 program_id, std::optional<Service::NFP::CabinetMode> mode);
@@ -547,6 +547,8 @@ private:
     std::set<u64> asked_recommended_settings;
 
     GRenderWindow* render_window = nullptr;
+    QWidget* fullscreen_window = nullptr;
+    std::optional<Qt::WindowFlags> fullscreen_window_flags;
     GameList* game_list = nullptr;
     LoadingScreen* loading_screen = nullptr;
     QTimer shutdown_timer;

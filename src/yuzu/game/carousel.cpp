@@ -33,6 +33,7 @@
 #include "qt_common/util/game_art.h"
 #include "yuzu/game/common.h"
 #include "yuzu/game/game_card.h"
+#include "yuzu/game/flat_game_list.h"
 
 namespace {
 
@@ -41,7 +42,6 @@ constexpr int SideGap = 16;
 constexpr int TitleReserve = 36;
 /// Room under the title for the pager row, which is always shown.
 constexpr int PagerReserve = 44;
-constexpr int MinCenterSize = 160;
 /// The narrowest a stacked card may peek past the one in front of it. Below this the stack
 /// shows fewer cards instead of slivers nobody can recognise.
 constexpr qreal MinPeek = 40.0;
@@ -268,15 +268,10 @@ CarouselMetrics MetricsFor(const QSize& area) {
     CarouselMetrics m;
     m.names = UISettings::values.show_game_name.GetValue();
     const qreal title = (m.names ? TitleReserve : 0.0) + PagerReserve;
-    // The stored index picks a share of the available height; anything out of range reads as
-    // full, so a stale value can never shrink the card away.
-    const auto fractions = GameCarousel::CardSizeFractions;
-    size_t size_index = UISettings::values.carousel_card_size.GetValue();
-    if (size_index >= fractions.size()) {
-        size_index = 0;
-    }
+    // The centered card is the carousel's icon size, shrunk only when the view is too short.
     const qreal available = std::max<qreal>(0.0, area.height() - 2 * SideGap - title);
-    m.card_h = std::max<qreal>(MinCenterSize, available * fractions[size_index]);
+    const qreal icon = UISettings::GameIconSize(Settings::GameListMode::CarouselView);
+    m.card_h = std::max<qreal>(UISettings::MinGameIconSize, std::min(icon, available));
     // The cartridge frame is portrait, and its slot is too: the stack, the peeks and the title
     // all space a rectangle instead of a square with a rectangle painted inside it.
     const bool cartridge = UISettings::values.game_icon_borders.GetValue() &&
@@ -585,6 +580,19 @@ GameCarousel::GameCarousel(QWidget* parent) : QListView{parent} {
     setContextMenuPolicy(Qt::CustomContextMenu);
     setFocusPolicy(Qt::StrongFocus);
 
+    m_loading_timer = new QTimer(this);
+    m_loading_timer->setInterval(32);
+    connect(m_loading_timer, &QTimer::timeout, viewport(), qOverload<>(&QWidget::update));
+    m_reveal_anim = new QVariantAnimation(this);
+    m_reveal_anim->setDuration(240);
+    m_reveal_anim->setStartValue(0.0);
+    m_reveal_anim->setEndValue(1.0);
+    m_reveal_anim->setEasingCurve(QEasingCurve::OutCubic);
+    connect(m_reveal_anim, &QVariantAnimation::valueChanged, this, [this](const QVariant& value) {
+        m_reveal_opacity = value.toReal();
+        viewport()->update();
+    });
+
     // Full-height cards mean large icon entries; Qt's small default pixmap cache would evict
     // them mid-animation and re-filter every frame. Raise it once, never lower it.
     if (QPixmapCache::cacheLimit() < 65536) {
@@ -661,7 +669,7 @@ GameCarousel::GameCarousel(QWidget* parent) : QListView{parent} {
     RefreshPagerPalette();
 }
 
-void GameCarousel::SetModel(GameListModel* model) {
+void GameCarousel::SetModel(GameListModel* source, FlatGameList* model) {
     QListView::setModel(model);
     // A repopulate replaces the rows, so the stored filter has to run over the new ones. The
     // centered game is remembered before its row goes, so the reload does not land elsewhere.
@@ -675,29 +683,36 @@ void GameCarousel::SetModel(GameListModel* model) {
     };
     connect(model, &QAbstractItemModel::rowsAboutToBeRemoved, this, remember_center);
     connect(model, &QAbstractItemModel::modelAboutToBeReset, this, remember_center);
-    connect(model, &GameListModel::PopulatingStarted, this, [this, remember_center] {
+    connect(source, &GameListModel::PopulatingStarted, this, [this, remember_center] {
         remember_center();
         m_populating = true;
+        m_reveal_anim->stop();
+        m_loading_clock.start();
+        m_loading_timer->start();
         m_position_anim->stop();
         m_visible.clear();
         viewport()->update();
     });
-    connect(model, &GameListModel::PopulatingCompleted, this, [this] {
+    connect(source, &GameListModel::PopulatingCompleted, this, [this] {
         m_populating = false;
+        m_loading_timer->stop();
+        m_reveal_opacity = 0.0;
+        m_reveal_anim->start();
         ScheduleRelayout();
     });
     connect(model, &QAbstractItemModel::rowsInserted, this, [this] { ScheduleRelayout(); });
     connect(model, &QAbstractItemModel::rowsRemoved, this, [this] { ScheduleRelayout(); });
     connect(model, &QAbstractItemModel::modelReset, this, [this] { ScheduleRelayout(); });
+    connect(model, &QAbstractItemModel::layoutChanged, this, [this] { ScheduleRelayout(); });
     ApplyFilter({}, model);
 }
 
-void GameCarousel::ApplyFilter(const QString& edit_filter_text, GameListModel* model) {
+void GameCarousel::ApplyFilter(const QString& edit_filter_text, QAbstractItemModel* model) {
     m_filter_text = edit_filter_text;
     m_visible.clear();
     for (int row = 0; row < model->rowCount(); ++row) {
-        QStandardItem* item = model->item(row, 0);
-        if (!item || Yuzu::FilterMatches(edit_filter_text, item)) {
+        const QModelIndex item = model->index(row, 0);
+        if (item.isValid() && Yuzu::FilterMatches(edit_filter_text, item)) {
             m_visible.push_back(row);
         }
     }
@@ -757,7 +772,7 @@ u64 GameCarousel::CenteredProgramId() const {
 }
 
 void GameCarousel::UpdateIconSize() {
-    // The card sizes follow the viewport, so there is nothing to recompute.
+    // The metrics are worked out per paint, from the setting and the viewport.
     viewport()->update();
 }
 
@@ -835,7 +850,7 @@ void GameCarousel::ScheduleRelayout() {
                 return;
             }
             m_pending_center = -1;
-            if (auto* model = qobject_cast<GameListModel*>(this->model())) {
+            if (auto* model = this->model()) {
                 ApplyFilter(m_filter_text, model);
             }
         },
@@ -844,6 +859,18 @@ void GameCarousel::ScheduleRelayout() {
 
 void GameCarousel::paintEvent(QPaintEvent*) {
     QPainter p(viewport());
+    if (m_populating) {
+        m_pager->hide();
+        p.setRenderHint(QPainter::Antialiasing);
+        const QPointF center = viewport()->rect().center();
+        const QRectF ring(center.x() - 15, center.y() - 30, 30, 30);
+        p.setPen(QPen(palette().color(QPalette::Highlight), 3, Qt::SolidLine, Qt::RoundCap));
+        p.drawArc(ring, int(-(m_loading_clock.elapsed() % 1000) * 360 * 16 / 1000), 240 * 16);
+        p.setPen(palette().color(QPalette::WindowText));
+        p.drawText(QRectF(0, center.y() + 10, viewport()->width(), 30), Qt::AlignCenter,
+                   tr("Scanning games..."));
+        return;
+    }
     if (m_visible.empty() || !model()) {
         m_pager->hide();
         return;
@@ -886,7 +913,7 @@ void GameCarousel::paintEvent(QPaintEvent*) {
         if (rect.right() < 0.0 || rect.left() >= viewport()->width()) {
             continue;
         }
-        const qreal alpha = StackAlpha(card.depth, max_depth);
+        const qreal alpha = StackAlpha(card.depth, max_depth) * m_reveal_opacity;
         if (alpha <= 0.0) {
             continue;
         }
@@ -910,7 +937,8 @@ void GameCarousel::paintEvent(QPaintEvent*) {
                 return std::abs(a.depth) < std::abs(b.depth);
             });
         if (nearest != cards.end() && std::abs(nearest->depth) < 0.5) {
-            p.setOpacity(std::max<qreal>(0.0, 1.0 - 2.0 * std::abs(nearest->depth)));
+            p.setOpacity(m_reveal_opacity *
+                         std::max<qreal>(0.0, 1.0 - 2.0 * std::abs(nearest->depth)));
             DrawTitle(p, model()->index(m_visible[nearest->position], 0), m, palette());
             p.setOpacity(1.0);
         }

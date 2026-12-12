@@ -26,18 +26,39 @@
 // background too (QueueWarmShaderParts), so the first run-time pipeline of a known set links.
 
 #include <chrono>
+#include <cstdlib>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 
 #include <boost/container/small_vector.hpp>
 
 #include <fmt/format.h>
 
+#include "common/game_presets.h"
 #include "common/logging.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_impl.h"
 
 namespace Vulkan::Nvn {
+
+namespace {
+bool AllowLiveGplOptimization(u64 title_id, const Device& device) {
+    if (title_id != Settings::MarioKartWorldProgramId || !device.IsNvidia()) {
+        return true;
+    }
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_NVN_GPL_OPTIMIZE");
+        if (value && std::string_view{value} == "1") {
+            return true;
+        }
+        LOG_INFO(Render_Vulkan, "[nvn] Mario Kart World: keeping fast-linked graphics pipelines "
+                                "during play to avoid competing whole-pipeline builds");
+        return false;
+    }();
+    return enabled;
+}
+} // namespace
 
 bool PipelineCache::Impl::ShaderSet::QueriesMatch(const TextureOracle& oracle) const {
     for (const StageArtifact& stage : translated.stages) {
@@ -128,7 +149,7 @@ void PipelineCache::Impl::QueueOptimize(std::shared_ptr<GraphicsPipeline> pipeli
                                         std::shared_ptr<ShaderSet> set,
                                         const GraphicsFixedState& state,
                                         const RenderPassKey& targets) {
-    if (!optimize_workers) {
+    if (!optimize_workers || !AllowLiveGplOptimization(options.title_id, device)) {
         return;
     }
     {
@@ -223,7 +244,7 @@ void PipelineCache::Impl::DeferOptimize(std::shared_ptr<GraphicsPipeline> pipeli
                                         std::shared_ptr<ShaderSet> set,
                                         const GraphicsFixedState& state,
                                         const RenderPassKey& targets) {
-    if (!optimize_workers || !pipeline) {
+    if (!optimize_workers || !pipeline || !AllowLiveGplOptimization(options.title_id, device)) {
         return;
     }
     std::scoped_lock lock{gpl_mutex};

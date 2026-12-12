@@ -1537,6 +1537,9 @@ conflicting use, at `MAX_LIVE_SHADOWS` (a partial entry goes back first) and at 
   `NotePoolWrite` invalidates the page at record time, but a copy-in recorded before that completion
   re-validates it with the old bytes, and the completion write is never seen. Only matters for a report
   inside a range bound as storage / read as indirect arguments (none seen so far).
+- A read-only mirror disarms dirty pages until their next copy. Prefetch consumes only
+  the requests it fulfills. A later binding renews the request, including a vertex binding
+  inside an open pass. Storage mirrors keep their access tracking and prefetch requests.
 - Raw global stores invalidate every *read-only* mirror (below); storage mirrors are in the raw table and take
   the stores themselves. A title with such a draw every frame re-copies the pages its later draws use
   (watch `ro_mirrors(... raw invalidations ...)` per present).
@@ -2370,6 +2373,10 @@ names the plan's layout (`DrawPlan::LayoutOf`; a sampled descriptor of an image 
 storage said SHADER_READ_ONLY while the image was in GENERAL). Rows: `image layout transitions`,
 `sampled bindings left in GENERAL`.
 
+Descriptor update templates read type-grouped buffer, image, and texel-view arrays. Replay
+packs these by contiguous region after resolving the final image layouts. Draws using only one
+descriptor type group can pass that array directly.
+
 ## Newgame "cracked tunnel" (M2 blocker) was a key-script timing artifact
 
 The grey, cracked, high-contrast frames at presents ~4,201-6,841 of the newgame run are DK's
@@ -2403,7 +2410,13 @@ each cache exact:
   last one and the binary present signal is only on the last segment. `SubmitSegments` flushes only
   the arena/staging chunks it has not flushed yet. A recorder that fails after an early piece
   waits for the pieces before it lets the flight go (`Recorder::Abort`). Counted in the log line
-  `[nvn] early submits: N ...` at shutdown.
+  `[nvn] early submits: N ...` at shutdown. With default coalescing, the third and later
+  early submissions wait at least 3,500 microseconds per piece. Open passes and live shadows
+  retain their longer threshold. Mario Kart World also waits up to 8 ms per piece while the
+  GPU is still processing an earlier submission.
+- **Graphics pipelines.** Each draw context keeps 512 sets of four entries. The hash selects
+  a set, then replay compares the programs, targets and fixed state and validates the shader
+  queries. A shader generation change clears graphics and compute entries together.
 - **Buffer range lookups** (`Impl::ResolveBuffer`): 16 recent results, valid while
   `pool_generation` is unchanged, each limited to the part of its pool in which no other pool
   starts (the address map's answer is the same for every address in it). `EnsureBacking` returns

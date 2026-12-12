@@ -194,10 +194,9 @@ bool PipelineCache::Impl::CanUsePush(u32 descriptor_count) const {
 std::shared_ptr<const SharedPipelineLayout> PipelineCache::Impl::CreateLayoutObjects(
     const VC::DescriptorLayout& descriptors, bool is_compute, VkShaderStageFlags push_stages) {
     boost::container::small_vector<VkDescriptorSetLayoutBinding, 32> bindings;
-    boost::container::small_vector<VkDescriptorUpdateTemplateEntry, 32> template_entries;
     u32 total = 0;
-    u32 slot_offset = 0;
     bool can_template = !descriptors.bindings.empty();
+    DescriptorTemplateLayout descriptor_scratch;
     for (const VC::DescriptorBinding& binding : descriptors.bindings) {
         const VkDescriptorType type = static_cast<VkDescriptorType>(binding.kind);
         bindings.push_back({
@@ -208,24 +207,10 @@ std::shared_ptr<const SharedPipelineLayout> PipelineCache::Impl::CreateLayoutObj
             .pImmutableSamplers = nullptr,
         });
         total += std::max<u32>(binding.count, 1);
-        const bool supported_template_kind =
-            binding.count >= 1 && (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-                                   type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
-                                   type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-                                   type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
-                                   type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
-        if (!supported_template_kind) {
-            can_template = false;
-        } else {
-            template_entries.push_back({
-                .dstBinding = binding.binding,
-                .dstArrayElement = 0,
-                .descriptorCount = binding.count,
-                .descriptorType = type,
-                .offset = static_cast<size_t>(slot_offset) * sizeof(DescriptorTemplateEntry),
-                .stride = sizeof(DescriptorTemplateEntry),
-            });
-            slot_offset += binding.count;
+        const auto section = DescriptorTemplateLayout::SectionOf(type);
+        can_template &= binding.count != 0 && section != DescriptorTemplateLayout::Count;
+        if (section != DescriptorTemplateLayout::Count) {
+            descriptor_scratch.counts[section] += binding.count;
         }
     }
     const bool push_descriptors = !bindings.empty() && CanUsePush(total);
@@ -247,9 +232,10 @@ std::shared_ptr<const SharedPipelineLayout> PipelineCache::Impl::CreateLayoutObj
                            can_template ? 1u : 0u,
                            static_cast<u32>(push_stages), push_constant_size,
                            static_cast<u32>(bindings.size())});
-    for (const VkDescriptorSetLayoutBinding& entry : bindings) {
+    for (size_t i = 0; i < bindings.size(); ++i) {
+        const auto& entry = bindings[i];
         key.insert(key.end(), {entry.binding, static_cast<u32>(entry.descriptorType),
-                               entry.descriptorCount, static_cast<u32>(entry.stageFlags)});
+                               descriptors.bindings[i].count, static_cast<u32>(entry.stageFlags)});
     }
     {
         std::scoped_lock lock{layout_cache_mutex};
@@ -259,6 +245,7 @@ std::shared_ptr<const SharedPipelineLayout> PipelineCache::Impl::CreateLayoutObj
     }
 
     auto out = std::make_shared<SharedPipelineLayout>();
+    out->descriptor_scratch = descriptor_scratch;
     out->push_descriptors = push_descriptors;
     out->push_constant_size = push_constant_size;
     if (!bindings.empty()) {
@@ -316,7 +303,12 @@ std::shared_ptr<const SharedPipelineLayout> PipelineCache::Impl::CreateLayoutObj
         .pushConstantRangeCount = range.size != 0 ? 1u : 0u,
         .pPushConstantRanges = range.size != 0 ? &range : nullptr,
     });
-    if (can_template && !template_entries.empty()) {
+    if (can_template) {
+        boost::container::small_vector<VkDescriptorUpdateTemplateEntry, 32> template_entries;
+        auto offsets = descriptor_scratch.Offsets();
+        for (const auto& binding : bindings) {
+            template_entries.push_back(DescriptorTemplateLayout::Entry(binding, offsets));
+        }
         out->update_template = device.GetLogical().CreateDescriptorUpdateTemplate({
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
             .pNext = nullptr,
@@ -332,7 +324,6 @@ std::shared_ptr<const SharedPipelineLayout> PipelineCache::Impl::CreateLayoutObj
             .pipelineLayout = *out->layout,
             .set = 0,
         });
-        out->template_entry_count = slot_offset;
     }
     std::scoped_lock lock{layout_cache_mutex};
     const auto [it, inserted] = layout_cache.try_emplace(std::move(key), std::move(out));
@@ -584,6 +575,7 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::AssembleGraphics(
             }
             pipeline->fast_linked = static_cast<bool>(pipeline->pipeline);
             if (pipeline->fast_linked) {
+                pipeline->linked_library_cache = library_cache;
                 ++stat_gpl_fast_links;
             } else {
                 // Something the parts cannot express (no fragment program, static rasterizer
@@ -604,7 +596,6 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::AssembleGraphics(
         pipeline->update_template =
             layout->update_template ? *layout->update_template : VK_NULL_HANDLE;
         pipeline->push_descriptors = layout->push_descriptors;
-        pipeline->template_entry_count = layout->template_entry_count;
         pipeline->push_constant_size = layout->push_constant_size;
         pipeline->push_constant_stages = push_stages;
         FillStages(*pipeline, ordered);
@@ -676,7 +667,6 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::AssembleCompute(
         pipeline->update_template =
             layout->update_template ? *layout->update_template : VK_NULL_HANDLE;
         pipeline->push_descriptors = layout->push_descriptors;
-        pipeline->template_entry_count = layout->template_entry_count;
         pipeline->push_constant_size = layout->push_constant_size;
         pipeline->push_constant_stages = VK_SHADER_STAGE_COMPUTE_BIT;
         pipeline->compute_layout = compute_layout;

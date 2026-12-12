@@ -342,6 +342,21 @@ TEST_CASE("NUP reads zstd members above the memory cache through a temporary fil
         REQUIRE(nup.VerifyIntegrity({}) == Loader::ResultStatus::Success);
     }
     REQUIRE(std::distance(fs::directory_iterator(spill_dir), fs::directory_iterator{}) == 0);
+
+    {
+        NupContainer nup{real.OpenFile(archive.string(), FileSys::OpenMode::Read), 1024 * 1024,
+                         spill_dir};
+        REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+        const auto file = nup.GetRomFSDir(0)->GetFile("large.bin");
+        REQUIRE(file != nullptr);
+        std::string chunk(100, '\0');
+        for (const size_t offset : {size_t{123456}, size_t{0}, size_t{77}, large.size() - 5}) {
+            const size_t count = file->Read(reinterpret_cast<u8*>(chunk.data()), chunk.size(), offset);
+            REQUIRE(count == std::min(chunk.size(), large.size() - offset));
+            REQUIRE(chunk.compare(0, count, large, offset, count) == 0);
+        }
+        REQUIRE(file->Read(reinterpret_cast<u8*>(chunk.data()), 10, large.size()) == 0);
+    }
 }
 
 TEST_CASE("NUP rejects a TOC whose counts or offsets wrap", "[nup]") {

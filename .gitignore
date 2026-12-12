@@ -85,3 +85,10 @@ externals/generated
 
 # Instrumented profile collection (the merged eglantine.profdata is committed at the root)
 /pgo-raw/
+
+# Local triage scratch: GitHub API dumps and verification notes
+/issues_recent.json
+/prs_open.json
+/releases.json
+/obsolete.json
+/verify/

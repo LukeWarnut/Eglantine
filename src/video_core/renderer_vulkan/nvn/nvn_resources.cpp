@@ -243,7 +243,7 @@ void Context::Impl::ImmediateSubmit(const std::function<void(vk::CommandBuffer)>
         .pNext = nullptr,
         .flags = 0,
     });
-    const VkSubmitInfo submit_info{
+    VkSubmitInfo submit_info{
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .pNext = nullptr,
         .waitSemaphoreCount = 0,
@@ -256,6 +256,19 @@ void Context::Impl::ImmediateSubmit(const std::function<void(vk::CommandBuffer)>
     };
     {
         std::scoped_lock lock{submit_mutex};
+        const auto [sparse_wait, sparse_value] = SparseSubmitWait();
+        const VkPipelineStageFlags wait_stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        const VkTimelineSemaphoreSubmitInfo timeline{
+            .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            .waitSemaphoreValueCount = 1,
+            .pWaitSemaphoreValues = &sparse_value,
+        };
+        if (sparse_wait != VK_NULL_HANDLE) {
+            submit_info.pNext = &timeline;
+            submit_info.waitSemaphoreCount = 1;
+            submit_info.pWaitSemaphores = &sparse_wait;
+            submit_info.pWaitDstStageMask = &wait_stages;
+        }
         vk::Check(queue.Submit(submit_info, *fence));
     }
     vk::Check(fence.Wait());

@@ -920,7 +920,7 @@ private:
     /// A tile-backed sparse storage (nvn_sparse.h): binds device memory for the tiles the pool
     /// mapped since the last use, takes it back from the unmapped ones, and uploads the mapped
     /// tiles whose bytes changed. `will_overwrite`: binds only.
-    void SyncSparse(Storage& s, bool will_overwrite);
+    void SyncSparse(Storage& s, bool will_overwrite, bool used_in_flight);
     /// Decodes ASTC on the GPU from imported guest memory or staged compressed bytes.
     /// Returns false when the CPU must decode it instead.
     bool UploadAstcOnGpu(Storage& s, const UploadPlan& plan, Pool& pool, const u8* data, u64 size);
@@ -1042,7 +1042,8 @@ private:
     /// Submits segments[submitted_segments..]; `binary_signals` go on the last one.
     void SubmitSegments(std::span<const VkSemaphore> binary_signals);
     bool RecordWindowFilter(Texture& texture, VkFormat source_format, const Frame& frame,
-                            const PixelRect& crop, const PixelRect& picture);
+                            const PixelRect& crop, const PixelRect& picture,
+                            Settings::ScalingFilter filter, bool aligned_area);
     void WarnUnsupportedPresentPasses(bool applied_filter);
     /// Acquires `count` more frames, records the generated frames into them and lists them in
     /// presentation order.
@@ -2340,6 +2341,7 @@ bool Recorder::EnsureContents(Storage& s, bool will_overwrite, bool keep_scaled)
     if (!impl.EnsureImage(s)) {
         return false;
     }
+    const bool used_in_flight = s.last_used_seq == flight.seq;
     s.last_used_seq = flight.seq;
     s.last_used_present = impl.stats.presents.load(std::memory_order_relaxed);
     if (s.scale_owner != nullptr) {
@@ -2352,7 +2354,7 @@ bool Recorder::EnsureContents(Storage& s, bool will_overwrite, bool keep_scaled)
         MakeNativeCurrent(s);
     }
     if (s.sparse) {
-        SyncSparse(s, will_overwrite);
+        SyncSparse(s, will_overwrite, used_in_flight);
         return true;
     }
     if (!s.contents_valid) {
@@ -2490,6 +2492,9 @@ bool Recorder::UpgradeImageCaps(Storage& s, bool need_storage, bool need_unrestr
         const bool saved = std::exchange(track_writes, false);
         PrepareImages({{&s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}});
         track_writes = saved;
+    }
+    if (s.sparse) {
+        impl.WaitSparseImageBinds(s);
     }
     auto old_image = std::make_shared<vk::Image>(std::move(s.image));
     auto old_views = std::make_shared<std::vector<vk::ImageView>>(
@@ -3080,7 +3085,7 @@ void Recorder::UploadStorage(Storage& s) {
     }
 }
 
-void Recorder::SyncSparse(Storage& s, bool will_overwrite) {
+void Recorder::SyncSparse(Storage& s, bool will_overwrite, bool used_in_flight) {
     SparseBacking& sparse = *s.sparse;
     if (!std::exchange(s.contents_valid, true)) {
         impl.NoteBindlessStorageChanged(s);
@@ -3090,7 +3095,9 @@ void Recorder::SyncSparse(Storage& s, bool will_overwrite) {
     }
     const Common::FrameStats::Scope stall{Common::FrameStats::Cause::TextureUpload};
     SparseBacking::Uploads uploads;
-    if (!sparse.Prepare(impl, s, uploads)) {
+    // Keep the existing synchronous path if this flight already referenced the image.
+    auto retain = used_in_flight ? std::shared_ptr<Storage>{} : s.weak_from_this().lock();
+    if (!sparse.Prepare(impl, s, uploads, std::move(retain))) {
         return;
     }
     // Unmapped coarse levels have real memory on MKW. Initialize it once on residency,
@@ -3620,6 +3627,9 @@ bool Recorder::Restandin(Storage& s, AstcStandin standin, bool deferred) {
         return true;
     }
     if (s.image) {
+        if (s.sparse) {
+            impl.WaitSparseImageBinds(s);
+        }
         // Earlier submissions and this one may still read the old image through its views.
         auto old_image = std::make_shared<vk::Image>(std::move(s.image));
         auto old_views = std::make_shared<std::vector<vk::ImageView>>(
@@ -7485,10 +7495,10 @@ VkImage Recorder::RawPresentCopy(Storage& s, VkFormat raw_format, bool sampled) 
 }
 
 bool Recorder::RecordWindowFilter(Texture& texture, VkFormat source_format, const Frame& frame,
-                                  const PixelRect& crop, const PixelRect& picture) {
+                                  const PixelRect& crop, const PixelRect& picture,
+                                  Settings::ScalingFilter filter, bool aligned_area) {
     Storage& source = *texture.storage;
     using Settings::ScalingFilter;
-    const auto filter = Settings::values.scaling_filter.GetValue();
     // ScaleForce shifts sampling positions even at native size. Use the plain blit when it
     // preserves the source bits without an intermediate sRGB-to-UNORM copy.
     const bool native_size = crop.width == picture.width && crop.height == picture.height;
@@ -7500,36 +7510,35 @@ bool Recorder::RecordWindowFilter(Texture& texture, VkFormat source_format, cons
                                        FormatType::Optimal)) {
         return false;
     }
-    const VkExtent2D extent{picture.width, picture.height};
-    if (impl.window_filter_setting != filter || impl.window_filter_format != frame.format ||
-        impl.window_filter_extent.width != extent.width ||
-        impl.window_filter_extent.height != extent.height) {
-        impl.window_filter.reset();
-        impl.window_fsr.reset();
-        impl.window_fsr3.reset();
-        impl.window_sgsr.reset();
-        impl.window_filter_failed = false;
-        impl.window_filter_setting = filter;
-        impl.window_filter_format = frame.format;
-        impl.window_filter_extent = extent;
+    const bool spatial = filter == ScalingFilter::Fsr || filter == ScalingFilter::Fsr3 ||
+                         filter == ScalingFilter::Sgsr || filter == ScalingFilter::SgsrEdge;
+    const VkExtent2D extent = spatial ? VkExtent2D{picture.width, picture.height} : VkExtent2D{};
+    // A changing crop can alternate between ScaleForce and either Area pass without rebuilding.
+    auto& cached = aligned_area ? impl.aligned_area_filter
+                               : filter == ScalingFilter::Area ? impl.area_filter
+                                                               : impl.window_filter;
+    if (cached.setting != filter || cached.format != frame.format ||
+        cached.extent.width != extent.width || cached.extent.height != extent.height) {
+        cached = {.setting = filter, .format = frame.format, .extent = extent};
     }
-    if (impl.window_filter_failed) {
+    if (cached.failed) {
         return false;
     }
     try {
-        if (!impl.window_filter) {
-            const bool spatial = filter == ScalingFilter::Fsr || filter == ScalingFilter::Fsr3 ||
-                                 filter == ScalingFilter::Sgsr || filter == ScalingFilter::SgsrEdge;
-            impl.window_filter = MakeWindowAdaptPass(impl.device, frame.format,
-                                                     spatial ? ScalingFilter::Bilinear : filter,
-                                                     impl.device.IsKhrPushDescriptorSupported());
+        if (!cached.pass) {
+            const bool push = impl.device.IsKhrPushDescriptorSupported();
+            cached.pass = aligned_area
+                              ? MakeAlignedArea(impl.device, frame.format, push)
+                              : MakeWindowAdaptPass(impl.device, frame.format,
+                                                    spatial ? ScalingFilter::Bilinear : filter,
+                                                    push);
             if (filter == ScalingFilter::Fsr) {
-                impl.window_fsr = std::make_shared<FSR>(impl.device, *impl.allocator, 1, extent);
+                cached.fsr = std::make_shared<FSR>(impl.device, *impl.allocator, 1, extent);
             } else if (filter == ScalingFilter::Fsr3) {
-                impl.window_fsr3 = std::make_shared<FSR3>(impl.device, *impl.allocator, 1, extent);
+                cached.fsr3 = std::make_shared<FSR3>(impl.device, *impl.allocator, 1, extent);
             } else if (filter == ScalingFilter::Sgsr || filter == ScalingFilter::SgsrEdge) {
-                impl.window_sgsr = std::make_shared<SGSR>(impl.device, *impl.allocator, 1, extent,
-                                                          filter == ScalingFilter::SgsrEdge);
+                cached.sgsr = std::make_shared<SGSR>(impl.device, *impl.allocator, 1, extent,
+                                                     filter == ScalingFilter::SgsrEdge);
             }
             LOG_INFO(Render_Vulkan,
                      "[nvn] window filter {} active (source format {}, frame format {})",
@@ -7537,7 +7546,7 @@ bool Recorder::RecordWindowFilter(Texture& texture, VkFormat source_format, cons
                      static_cast<u32>(frame.format));
         }
     } catch (const vk::Exception& exception) {
-        impl.window_filter_failed = true;
+        cached.failed = true;
         LOG_WARNING(Render_Vulkan, "[nvn] window filter {} unavailable: {}",
                     static_cast<u32>(filter), exception.what());
         return false;
@@ -7563,12 +7572,7 @@ bool Recorder::RecordWindowFilter(Texture& texture, VkFormat source_format, cons
     PrepareImages({{&source, VK_IMAGE_LAYOUT_GENERAL}});
     track_writes = saved;
     VkImageView view = source_view;
-    Common::Rectangle<f32> uv{
-        static_cast<f32>(crop.x) / static_cast<f32>(source.extent.width),
-        static_cast<f32>(crop.y) / static_cast<f32>(source.extent.height),
-        static_cast<f32>(crop.x + crop.width) / static_cast<f32>(source.extent.width),
-        static_cast<f32>(crop.y + crop.height) / static_cast<f32>(source.extent.height),
-    };
+    auto uv = NormalizePresentCrop(crop, source.extent.width, source.extent.height);
     const auto upscale = [&](auto& pass) {
         if (pass) {
             view = pass->Record(impl.device, Cmd(), 0, *source.image, view,
@@ -7578,16 +7582,16 @@ bool Recorder::RecordWindowFilter(Texture& texture, VkFormat source_format, cons
             uv = {0.0f, 0.0f, 1.0f, 1.0f};
         }
     };
-    upscale(impl.window_fsr);
-    upscale(impl.window_fsr3);
-    upscale(impl.window_sgsr);
-    auto descriptors = impl.window_filter->RecordTexture(
+    upscale(cached.fsr);
+    upscale(cached.fsr3);
+    upscale(cached.sgsr);
+    auto descriptors = cached.pass->RecordTexture(
         Cmd(), frame, view, uv,
         {picture.x, picture.y, picture.x + picture.width, picture.y + picture.height});
     if (descriptors) {
         flight.keepalive.push_back(std::move(descriptors));
     }
-    flight.keepalive.push_back(impl.window_filter);
+    flight.keepalive.push_back(cached.pass);
     return true;
 }
 
@@ -7737,8 +7741,9 @@ bool Recorder::RecordPresent(Texture& texture, Frame& frame, std::vector<Frame*>
     // picture, not the frame the chain above draws into.
     VkImage picture_source = VK_NULL_HANDLE;
     VkImageLayout picture_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    const auto requested_filter = Settings::values.scaling_filter.GetValue();
     const VkFilter present_filter =
-        Settings::values.scaling_filter.GetValue() == Settings::ScalingFilter::NearestNeighbor
+        requested_filter == Settings::ScalingFilter::NearestNeighbor
             ? VK_FILTER_NEAREST
             : VK_FILTER_LINEAR;
     // The window's layout: the screen rectangle the picture goes into (aspect ratio setting,
@@ -7749,16 +7754,10 @@ bool Recorder::RecordPresent(Texture& texture, Frame& frame, std::vector<Frame*>
         CropRectOf(window_crop.x, window_crop.y, window_crop.width, window_crop.height,
                    guest.extent.width, guest.extent.height);
     // The same part in the pixels of the image that is read (the twin of a scaled texture).
-    PixelRect crop_rect = guest_crop;
-    if (&s != &guest) {
-        const Rescale::Rect scaled = Rescale::ScaleRect(
-            present_scale, {static_cast<s32>(guest_crop.x), static_cast<s32>(guest_crop.y),
-                            guest_crop.width, guest_crop.height});
-        crop_rect.x = (std::min)(static_cast<u32>(scaled.x), s.extent.width - 1);
-        crop_rect.y = (std::min)(static_cast<u32>(scaled.y), s.extent.height - 1);
-        crop_rect.width = (std::min)(scaled.width, s.extent.width - crop_rect.x);
-        crop_rect.height = (std::min)(scaled.height, s.extent.height - crop_rect.y);
-    }
+    const PixelRect crop_rect =
+        &s != &guest
+            ? ScalePresentCrop(guest_crop, present_scale, s.extent.width, s.extent.height)
+            : guest_crop;
     // The picture's aspect ratio is the guest's, whatever size the pixels are read at.
     const PixelRect picture_rect =
         PresentRectOf(layout.screen, layout.width, layout.height, guest_crop.width,
@@ -7770,16 +7769,37 @@ bool Recorder::RecordPresent(Texture& texture, Frame& frame, std::vector<Frame*>
     const bool raw_copy = raw_format != s.host.format && UnormOfSrgb(frame_format) == frame_format;
     // Sample encoded values into UNORM frames; sRGB attachments require a decoding source
     // view so their automatic encode preserves the colours, just as the plain blit does.
-    const VkFormat filter_format = raw_copy ? raw_format : texture_format;
+    const VkFormat filter_format =
+        UnormOfSrgb(frame_format) == frame_format ? raw_format : texture_format;
     const auto filter_twin = &s != &guest ? impl.ScaledTextureOf(texture) : nullptr;
     Texture& filter_texture = filter_twin ? *filter_twin : texture;
-    if (RecordWindowFilter(filter_texture, filter_format, frame, crop_rect, picture_rect)) {
+    const Debug::Config& debug = Debug::Get();
+    const auto window_filter =
+        debug.area_minification
+            ? WindowFilterFor(requested_filter, crop_rect.width, crop_rect.height,
+                              picture_rect.width, picture_rect.height)
+            : requested_filter;
+    const bool aligned_area =
+        window_filter == Settings::ScalingFilter::Area &&
+        AreaHasAlignedKernel(crop_rect.width, crop_rect.height, picture_rect.width,
+                             picture_rect.height);
+    const bool area_blit =
+        aligned_area && present_filter == VK_FILTER_LINEAR && filter_format == s.host.format &&
+        AreaBlitMatches(crop_rect.width, crop_rect.height, picture_rect.width, picture_rect.height) &&
+        impl.device.IsFormatSupported(filter_format,
+                                      VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT,
+                                      FormatType::Optimal) &&
+        impl.device.IsFormatSupported(frame_format, VK_FORMAT_FEATURE_BLIT_DST_BIT,
+                                      FormatType::Optimal);
+    if (!area_blit && RecordWindowFilter(filter_texture, filter_format, frame, crop_rect,
+                                          picture_rect, window_filter, aligned_area)) {
         through_passes = true;
         picture_source = *s.image;
         picture_layout = VK_IMAGE_LAYOUT_GENERAL;
         frame.source_encoding = PresentEncoding(texture_format);
     }
-    WarnUnsupportedPresentPasses(through_passes);
+    WarnUnsupportedPresentPasses(through_passes || area_blit);
     if (!through_passes) {
         // The game renders to an sRGB texture, whose raw bytes are already encoded. A blit reads
         // an sRGB source as linear and writes the (UNORM) frame as is, which darkens the picture:
@@ -8048,12 +8068,8 @@ bool Recorder::RecordPresent(Texture& texture, Frame& frame, std::vector<Frame*>
                        (present_index - 1) % schedule.every == 0) ||
                       Common::FrameCapture::Listed(present_index);
     }
-    // Captures and screenshots are the guest's picture, rendered from the present blit's source
-    // by the same blit and filter into an image of their own size: what the emulated path's
-    // RequestScreenshot renders from the guest framebuffer (the layer through the scaling filter,
-    // stretched into the layout's screen rectangle). The frame is not read: it has the window's
-    // size, and DLAA, DLSS 5 neural rendering and the final FSR above change it, none of which
-    // the emulated path's captures and screenshots contain.
+    // By default, capture the guest picture at the requested size. The optional present capture
+    // instead reads the window frame, including the window filter and any later upscaling.
     // `frame [N]` diag request: every present that claims a unit of the budget is saved too,
     // into the request's folder and independent of EDEN_NX2_FRAME_CAPTURE.
     const bool environment_due = !impl.capture_directory.empty() && capture_due;
@@ -8070,16 +8086,41 @@ bool Recorder::RecordPresent(Texture& texture, Frame& frame, std::vector<Frame*>
             picture_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         }
     };
+    const auto record_readback = [&](PictureReadback& readback,
+                                     const Layout::FramebufferLayout& requested_layout) {
+        if (debug.capture_present) {
+            LOG_INFO(Render_Vulkan,
+                     "[nvn] present capture #{}: texture={}x{} crop={}x{}+{},{} source={}x{} "
+                     "sample={}x{}+{},{} picture={}x{}+{},{} window={}x{} scale={}/{} "
+                     "filter={} shader={} aligned_area={} storage_format={} view_format={} "
+                     "frame_format={}",
+                     present_index, guest.extent.width, guest.extent.height, guest_crop.width,
+                     guest_crop.height, guest_crop.x, guest_crop.y, s.extent.width, s.extent.height,
+                     crop_rect.width, crop_rect.height, crop_rect.x, crop_rect.y, picture_rect.width,
+                     picture_rect.height, picture_rect.x, picture_rect.y, frame.width, frame.height,
+                     setting.up, setting.Divisor(), static_cast<u32>(window_filter),
+                     through_passes, aligned_area, static_cast<u32>(s.host.format),
+                     static_cast<u32>(filter_format), static_cast<u32>(frame_format));
+            RecordPictureReadback(readback, *frame.image, VK_IMAGE_LAYOUT_GENERAL,
+                                  {0, 0, frame.width, frame.height}, VK_FILTER_NEAREST,
+                                  {0, 0, readback.picture.width, readback.picture.height});
+        } else {
+            prepare_readback_source();
+            RecordPictureReadback(readback, picture_source, picture_layout, crop_rect,
+                                  present_filter, ScreenRect(requested_layout.screen,
+                                                             requested_layout.width,
+                                                             requested_layout.height));
+        }
+    };
     const bool gpu_capture_due = !gpu_capture_png.empty();
     if (environment_due || request_due || gpu_capture_due) {
-        prepare_readback_source();
         // The nx2:vi2 path's capture: Layout::DefaultFrameLayout(1280, 720).
-        const Layout::FramebufferLayout capture_layout = Layout::DefaultFrameLayout(1280, 720);
+        const Layout::FramebufferLayout capture_layout =
+            debug.capture_present ? Layout::DefaultFrameLayout(frame.width, frame.height)
+                                  : Layout::DefaultFrameLayout(1280, 720);
         PictureReadback readback =
             CreatePictureReadback(frame, capture_layout.width, capture_layout.height);
-        RecordPictureReadback(
-            readback, picture_source, picture_layout, crop_rect, present_filter,
-            ScreenRect(capture_layout.screen, capture_layout.width, capture_layout.height));
+        record_readback(readback, capture_layout);
         flight.capture = InFlight::Capture{
             .buffer = std::move(readback.buffer),
             .picture = readback.picture,
@@ -8106,10 +8147,7 @@ bool Recorder::RecordPresent(Texture& texture, Frame& frame, std::vector<Frame*>
                     // A new request replaced the one the readback was sized for: next present.
                     requests->ReleaseScreenshotClaim();
                 } else {
-                    prepare_readback_source();
-                    RecordPictureReadback(
-                        readback, picture_source, picture_layout, crop_rect, present_filter,
-                        ScreenRect(claimed.screen, claimed.width, claimed.height));
+                    record_readback(readback, claimed);
                     flight.screenshot = InFlight::Screenshot{
                         .buffer = std::move(readback.buffer),
                         .picture = readback.picture,
@@ -8333,8 +8371,13 @@ void Recorder::SubmitSegments(std::span<const VkSemaphore> binary_signals) {
     };
     std::vector<Info> infos(count);
     std::vector<VkSubmitInfo> submits(count);
+    const auto [sparse_wait, sparse_value] = impl.SparseSubmitWait();
     for (size_t k = 0; k < count; ++k) {
-        const Segment& segment = segments[first + k];
+        Segment& segment = segments[first + k];
+        if (sparse_wait != VK_NULL_HANDLE) {
+            segment.wait_semaphores.push_back(sparse_wait);
+            segment.wait_values.push_back(sparse_value);
+        }
         Info& info = infos[k];
         const bool last = first + k + 1 == segments.size();
         info.signals[0] = *queue.timeline;
@@ -8422,9 +8465,9 @@ void Recorder::SubmitSegments(std::span<const VkSemaphore> binary_signals) {
         flight.gpu_submitted_value =
             (std::max)(flight.gpu_submitted_value, segments.back().signal_value);
     }
-    if (impl.mario_kart_world && count != 0) {
-        impl.mkw_last_submit_semaphore = *queue.timeline;
-        impl.mkw_last_submit_value = segments.back().signal_value;
+    if (count != 0) {
+        impl.last_replay_submit_semaphore = *queue.timeline;
+        impl.last_replay_submit_value = segments.back().signal_value;
     }
     if (impl.options.on_queue_submit) {
         // Force maximum clocks (renderer_force_max_clock): the renderer's TurboMode keeps the GPU
@@ -8472,18 +8515,10 @@ void Recorder::MaybeSubmitEarly() {
         (!draw.PassOpen() && (draw.HasInlineUpdates() || draw.HasPendingClears()))) {
         return;
     }
-    if (impl.mario_kart_world && impl.mkw_coalesce_early_submit && early_pieces >= 2) {
-        return;
-    }
     const auto now = std::chrono::steady_clock::now();
     const u64 elapsed = static_cast<u64>(
         std::chrono::duration_cast<std::chrono::microseconds>(now - piece_start).count());
-    const u64 normal_us =
-        early_pieces == 0
-            ? config.early_first_us
-            : ((!impl.mario_kart_world && impl.mkw_coalesce_early_submit && early_pieces >= 2)
-                   ? (std::max<u64>)(config.early_interval_us, 3500)
-                   : config.early_interval_us);
+    const u64 normal_us = early_pieces == 0 ? config.early_first_us : config.early_interval_us;
     if (impl.mkw_coalesce_early_submit) {
         const u64 done = impl.gpu_completed_seq.load(std::memory_order_relaxed);
         const u64 busy_until = impl.gpu_submitted_seq.load(std::memory_order_relaxed);
@@ -8491,13 +8526,8 @@ void Recorder::MaybeSubmitEarly() {
         if (done < busy_until && busy_until < flight.seq && elapsed < busy_wait_us) {
             return;
         }
-        const bool due =
-            impl.mario_kart_world
-                ? MkwEarlySubmitDue(early_pieces, elapsed, normal_us, config.early_pass_us,
-                                    draw.PassOpen(), draw.HasShadows())
-                : CoalescedEarlySubmitDue(elapsed, normal_us, config.early_pass_us,
-                                          draw.PassOpen(), draw.HasShadows());
-        if (!due) {
+        if (!CoalescedEarlySubmitDue(early_pieces, elapsed, normal_us, config.early_pass_us,
+                                     draw.PassOpen(), draw.HasShadows())) {
             return;
         }
     } else {
@@ -8712,6 +8742,7 @@ void Context::Impl::FlushSubmitBatch() {
             all_cmds.reserve(entries.size());
             std::vector<VkSubmitInfo> submits;
             submits.reserve(entries.size());
+            const auto [sparse_wait, sparse_value] = SparseSubmitWait();
             u64 max_seq = 0;
             size_t first = 0;
             while (first < entries.size()) {
@@ -8733,6 +8764,11 @@ void Context::Impl::FlushSubmitBatch() {
                 }
                 SubmitBatch::Entry& head = entries[first];
                 const SubmitBatch::Entry& tail = entries[last];
+                if (sparse_wait != VK_NULL_HANDLE) {
+                    head.wait_semaphores.push_back(sparse_wait);
+                    head.wait_values.push_back(sparse_value);
+                    head.wait_stages.push_back(ALL_STAGES);
+                }
                 head.timeline = {
                     .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
                     .pNext = nullptr,
@@ -8785,10 +8821,8 @@ void Context::Impl::FlushSubmitBatch() {
                                                 std::memory_order_relaxed)) {
                 }
             }
-            if (mario_kart_world) {
-                mkw_last_submit_semaphore = entries.back().queue_timeline;
-                mkw_last_submit_value = entries.back().queue_signal_value;
-            }
+            last_replay_submit_semaphore = entries.back().queue_timeline;
+            last_replay_submit_value = entries.back().queue_signal_value;
             if (options.on_queue_submit) {
                 options.on_queue_submit();
             }

@@ -19,7 +19,9 @@
 #include "video_core/renderer_vulkan/nvn/nvn_barrier.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw_resources.h"
+#include "video_core/renderer_vulkan/nvn/nvn_descriptor_template.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pass_state.h"
+#include "video_core/renderer_vulkan/nvn/nvn_uniform_snapshot.h"
 #include "video_core/renderer_vulkan/nvn/nvn_vertex_stage.h"
 
 namespace {
@@ -42,6 +44,36 @@ struct Descriptors {
 };
 
 } // namespace
+
+TEST_CASE("NVN uniform lookup rechecks the live snapshot after drops and collisions",
+          "[nvn][pass_state][nvn-uniform]") {
+    using Vulkan::Nvn::UniformSnapshotView;
+    using VideoCommon::Nvn::UniformSnapshot;
+    constexpr size_t missing = UniformSnapshotView::npos;
+    UniformSnapshotView view;
+    UniformSnapshot snap;
+    snap.ranges = {{0x1000, 0x1100, 0}, {0x9000, 0x9800, 0x100}};
+    snap.bytes.resize(0x900);
+    view.Reset(&snap, 4);
+    CHECK(view.Find(0x1000, 0x100) == 0);
+    CHECK(view.Find(0x1010, 0xf0) == 0);
+    CHECK(view.Find(0x1010, 0xf1) == missing);
+    CHECK(view.Find(0x1100, 1) == missing);
+    CHECK(view.Find(0x9000, 1) == 1);
+    CHECK(view.Find(0x1000, 1) == 0);
+    CHECK(view.Find(0x9000, 0x800) == 1);
+    CHECK(view.Drop(0x97ff, 0x9900) == 1);
+    CHECK(view.Find(0x9000, 0x100) == missing);
+    view.Reset(nullptr);
+    CHECK(view.Find(0x9000, 1) == missing);
+    snap.ranges.erase(snap.ranges.begin());
+    view.Reset(&snap, 5);
+    CHECK(view.Find(0x9000, 0x800) == 0);
+    CHECK(view.Find(0x1000, 1) == missing);
+    CHECK(view.Find(0x9000, ~u64{0}) == missing);
+    CHECK(view.DropAll() == 1);
+    CHECK(view.Find(0x9000, 1) == missing);
+}
 
 TEST_CASE("NVN dynamic values retain exact float bits and the force-record path",
           "[nvn][pass_state]") {
@@ -162,6 +194,59 @@ TEST_CASE("NVN pass state: template descriptors elide identical buffer and image
         state.OnPipelineBind(layout, true);
         REQUIRE_FALSE(state.TakeTemplateDescriptors(layout, buffers, images));
     }
+}
+
+TEST_CASE("NVN descriptor templates read interleaved bindings from typed scratch arrays",
+          "[nvn][pass_state][descriptor-template]") {
+    using Vulkan::Nvn::DescriptorTemplateLayout;
+    const DescriptorTemplateLayout layout{{2, 3, 1}};
+    const std::array<VkDescriptorSetLayoutBinding, 5> bindings{{
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, {}, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, {}, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1, {}, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, {}, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, {}, nullptr},
+    }};
+    const std::array buffers{
+        VkDescriptorBufferInfo{Handle<VkBuffer>(8), 0, 256},
+        VkDescriptorBufferInfo{Handle<VkBuffer>(9), 64, 32},
+    };
+    std::array images{
+        VkDescriptorImageInfo{Handle<VkSampler>(2), Handle<VkImageView>(3),
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        VkDescriptorImageInfo{Handle<VkSampler>(4), Handle<VkImageView>(5),
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        VkDescriptorImageInfo{VK_NULL_HANDLE, Handle<VkImageView>(6), VK_IMAGE_LAYOUT_GENERAL},
+    };
+    const std::array views{Handle<VkBufferView>(7)};
+    std::vector<std::byte> scratch;
+    auto offsets = layout.Offsets();
+    std::array<VkDescriptorUpdateTemplateEntry, bindings.size()> entries;
+    for (size_t i = 0; i < bindings.size(); ++i) {
+        entries[i] = DescriptorTemplateLayout::Entry(bindings[i], offsets);
+        CHECK(entries[i].dstBinding == bindings[i].binding);
+        CHECK(entries[i].descriptorType == bindings[i].descriptorType);
+        CHECK(entries[i].descriptorCount == bindings[i].descriptorCount);
+    }
+
+    const auto check = [&] {
+        const auto* data =
+            static_cast<const std::byte*>(layout.Pack(buffers, images, views, scratch));
+        REQUIRE(data == scratch.data());
+        CHECK(std::memcmp(data + entries[0].offset, &images[0], entries[0].stride) == 0);
+        CHECK(std::memcmp(data + entries[0].offset + entries[0].stride, &images[1],
+                          entries[0].stride) == 0);
+        CHECK(std::memcmp(data + entries[1].offset, &buffers[0], entries[1].stride) == 0);
+        CHECK(std::memcmp(data + entries[2].offset, &views[0], entries[2].stride) == 0);
+        CHECK(std::memcmp(data + entries[3].offset, &buffers[1], entries[3].stride) == 0);
+        CHECK(std::memcmp(data + entries[4].offset, &images[2], entries[4].stride) == 0);
+    };
+    check();
+    images[2].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    check();
+    CHECK(layout.Pack(buffers, images, {}, scratch) == nullptr);
+    const DescriptorTemplateLayout buffers_only{{2, 0, 0}};
+    CHECK(buffers_only.Pack(buffers, {}, {}, scratch) == buffers.data());
 }
 
 TEST_CASE("NVN pass state: bindless descriptor set elides identical same-layout binds",
@@ -779,14 +864,13 @@ TEST_CASE("NVN draw plan: image uses merge their layouts, sample-only only when 
     DrawPlan plan;
     const auto sampled = std::make_shared<Storage>();
     const auto written = std::make_shared<Storage>();
-    const auto absent = std::make_shared<Storage>();
 
     // Two samples of one image in one layout: one use, nothing but sampling.
-    plan.UseImage(sampled, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true);
-    plan.UseImage(sampled, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true);
+    const u32 first = plan.UseImage(sampled, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true);
+    CHECK(plan.UseImage(sampled, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true) == first);
     // Sampled and bound as a storage image: GENERAL, and no longer sample-only.
-    plan.UseImage(written, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true);
-    plan.UseImage(written, VK_IMAGE_LAYOUT_GENERAL);
+    const u32 second = plan.UseImage(written, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true);
+    CHECK(plan.UseImage(written, VK_IMAGE_LAYOUT_GENERAL) == second);
     REQUIRE(plan.images.size() == 2);
     CHECK(plan.images[0].owner == sampled);
     CHECK(plan.images[0].layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -795,14 +879,12 @@ TEST_CASE("NVN draw plan: image uses merge their layouts, sample-only only when 
     CHECK(plan.images[1].layout == VK_IMAGE_LAYOUT_GENERAL);
     CHECK_FALSE(plan.images[1].sample_only);
 
-    // Every descriptor of an image names the merged layout; an image the plan does not use keeps
-    // the descriptor's own.
-    CHECK(plan.LayoutOf(written.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ==
-          VK_IMAGE_LAYOUT_GENERAL);
-    CHECK(plan.LayoutOf(sampled.get(), VK_IMAGE_LAYOUT_GENERAL) ==
-          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    CHECK(plan.LayoutOf(absent.get(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ==
-          VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    // Descriptors keep their indices when the vector grows and read the final layout.
+    plan.images.reserve(plan.images.capacity() + 1);
+    REQUIRE(first == 0);
+    REQUIRE(second == 1);
+    CHECK(plan.images[first].layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    CHECK(plan.images[second].layout == VK_IMAGE_LAYOUT_GENERAL);
 
     // A storage use first, a sample later: still not sample-only.
     plan.Clear();

@@ -18,6 +18,17 @@
 
 namespace VideoCommon::Nvn {
 
+enum class ScalarCommand : u8 {
+    None,
+    Viewport,
+    Scissor,
+    BindTexture,
+    BindUniformBuffer,
+    BindStorageBuffer,
+    BindVertexBuffer,
+    CallCommands,
+};
+
 /// The NVN entry point the calling thread is executing (set by the HLE bridge around a body), so
 /// the Recorder's diagnostics can name the game call that produced them. Null outside a call.
 /// Thread-local; a diagnostic only, never read for behaviour. Set around each HLE body; a body
@@ -163,6 +174,8 @@ public:
     [[nodiscard]] u64 QueueLastSeq(u64 queue_va);
     /// Blocks until everything submitted on the queue completed and its guest writes landed.
     bool QueueFinish(u64 queue_va, std::chrono::nanoseconds timeout);
+    [[nodiscard]] bool RequestQueueFinish(u64 seq);
+    [[nodiscard]] bool QueueFinishReady(u64 seq);
     /// Presents window texture `slot` on the queue. Returns the sequence number, 0 on failure.
     u64 QueuePresentTexture(u64 queue_va, u64 window_va, u32 slot);
 
@@ -176,6 +189,7 @@ public:
     /// guest writes applied). Replaces the previous observer; pass {} to remove it. The observer
     /// must not call back into the Recorder's blocking methods.
     void SetCompletionObserver(std::function<void(u64 seq)> observer);
+    void SetQueueFinishObserver(std::function<void(u64)> observer);
     /// Calls Sink::Destroy for objects that became unreachable. Done automatically on every
     /// submit/present/create; exposed for tests and shutdown.
     void FlushDestroys();
@@ -347,6 +361,10 @@ public:
     /// `values_va`: 4 floats (or 4 ints/uints when is_integer).
     void ClearColor(u64 cmd_va, s32 index, u64 values_va, u32 mask, bool is_integer);
     void ClearDepthStencil(u64 cmd_va, f32 depth, u32 depth_mask, s32 stencil, u32 stencil_mask);
+    void RecordScalar(ScalarCommand command, u64 cmd_va, const std::array<s32, 4>& values);
+    /// False without side effects if an argument is invalid or the call would fault, grow or block.
+    [[nodiscard]] bool TryRecordScalar(ScalarCommand command, u64 cmd_va,
+                                       const std::array<u64, 4>& args);
     void SetViewports(u64 cmd_va, s32 first, s32 count, u64 values_va); ///< 4 floats each
     void SetScissors(u64 cmd_va, s32 first, s32 count, u64 values_va);  ///< 4 ints each
     void SetDepthRanges(u64 cmd_va, s32 first, s32 count, u64 values_va); ///< 2 floats each

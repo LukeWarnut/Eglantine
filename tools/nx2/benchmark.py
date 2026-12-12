@@ -9,6 +9,7 @@ import argparse
 import base64
 import configparser
 import csv
+import difflib
 import fcntl
 import json
 import math
@@ -28,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from debug_mcp import BUTTONS, Emulator, EmulatorError
 from benchmark_input import CAMERA, read_input
 from benchmark_capture import OVERLAY_CORNERS, OVERLAY_DEFAULT, OVERLAY_SECTIONS
+import benchmark_mkw as mkw
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -59,6 +61,10 @@ def number(value, lower, upper):
 
 def seconds(value):
     return type(value) is int and 1 <= value <= 900
+
+
+def normalized_label(text):
+    return "".join(char for char in text.casefold() if char.isalnum())
 
 
 def source_path(base, value):
@@ -122,7 +128,10 @@ def validate_case(case):
         require(isinstance(stage, dict), "boot stage must be an object")
         action = stage.keys() - {"timeout_s"}
         require(action in ({"wait_s"}, {"steps"}, {"min_luma"}, {"max_luma"},
-                           {"wait_text"}, {"wait_text", "steps"}),
+                           {"wait_text"}, {"wait_text", "steps"}, {"wait_manual"},
+                           {"wait_race_timer"}, {"wait_menu"}, {"wait_menu", "steps"},
+                           {"wait_menu_optional"}, {"wait_menu_optional", "steps"},
+                           {"menu_select"}, {"select_course"}, {"calibrate"}),
                 f"invalid boot stage: {stage!r}")
         require(seconds(stage.get("timeout_s", 60)), "invalid boot timeout_s")
         if "steps" in stage:
@@ -135,6 +144,28 @@ def validate_case(case):
         elif "wait_text" in stage:
             require(isinstance(stage["wait_text"], str) and stage["wait_text"].strip(),
                     "wait_text must be a nonempty string")
+        elif "wait_menu" in stage:
+            require(isinstance(stage["wait_menu"], str) and stage["wait_menu"].strip(),
+                    "wait_menu must be a nonempty string")
+        elif "wait_menu_optional" in stage:
+            require(isinstance(stage["wait_menu_optional"], str)
+                    and stage["wait_menu_optional"].strip(),
+                    "wait_menu_optional must be a nonempty string")
+        elif "menu_select" in stage:
+            require(isinstance(stage["menu_select"], str) and stage["menu_select"].strip(),
+                    "menu_select must be a nonempty entry name")
+        elif "select_course" in stage:
+            require(isinstance(stage["select_course"], str) and stage["select_course"].strip(),
+                    "select_course must be a nonempty course name")
+        elif "calibrate" in stage:
+            require(stage["calibrate"] is True, "calibrate must be true")
+        elif "wait_manual" in stage:
+            labels = stage["wait_manual"]
+            require(isinstance(labels, list) and labels
+                    and all(isinstance(label, str) and normalized_label(label) for label in labels),
+                    "wait_manual must be a nonempty list of screen labels")
+        elif "wait_race_timer" in stage:
+            require(stage["wait_race_timer"] is True, "wait_race_timer must be true")
     if "save" in case:
         save = case["save"]
         require(isinstance(save, dict) and save.keys() == {"source", "target"},
@@ -196,9 +227,13 @@ def load_suite(manifest, selected_cases, selected_variants, *, include_disabled=
     suite = json.loads(manifest.read_text())
     require(isinstance(suite, dict), "manifest must be an object")
     require(isinstance(suite.get("cases"), list), "cases must be an array")
+    defaults = suite.get("case_defaults", {})
+    require(isinstance(defaults, dict) and defaults.keys() <= {"title", "game", "program_id", "measure"},
+            "case_defaults supports title, game, program_id and measure")
     cases = {}
     for template in suite["cases"]:
-        for case in expand_slots(template):
+        require(isinstance(template, dict), "case must be an object")
+        for case in expand_slots({**defaults, **template}):
             name = case["id"]
             require(ID.fullmatch(name) and name not in cases, f"invalid or duplicate case ID: {name}")
             validate_case(case)
@@ -375,20 +410,128 @@ def screenshot(client, height=360, timeout=2):
     return base64.b64decode(result["png_base64"])
 
 
+def race_timer_running(png):
+    crop = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "image2pipe", "-i", "-", "-vf",
+         "crop=iw*0.19:ih*0.075:iw*0.81:ih*0.011,scale=iw*3:ih*3",
+         "-frames:v", "1", "-threads", "1", "-c:v", "png", "-f", "image2pipe", "-"],
+        input=png, capture_output=True, check=True, timeout=5,
+    )
+    ocr = subprocess.run(
+        ["tesseract", "stdin", "stdout", "--psm", "7", "-c", "tessedit_char_whitelist=0123456789:."],
+        input=crop.stdout, capture_output=True, check=True, timeout=5,
+    )
+    timer = ocr.stdout.strip().strip(b".")
+    return bool(re.fullmatch(rb"\d{1,2}:[0-5]\d\.\d{3}", timer) and timer.strip(b"0:."))
+
+
+MENU_CROPS = ((40, 40, 470, 665), (120, 120, 430, 640), (860, 535, 1120, 615),
+              (0, 520, 545, 720), (430, 640, 900, 710), (450, 100, 850, 240))
+
+
+def menu_lines(png):
+    lines = []
+    for left, top, right, bottom in MENU_CROPS:
+        for psm in ("6", "11"):
+            crop = subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "image2pipe", "-i", "-", "-vf",
+                 f"crop={right - left}:{bottom - top}:{left}:{top},scale=iw*4:ih*4:flags=lanczos,format=gray",
+                 "-frames:v", "1", "-f", "image2pipe", "-"],
+                input=png, capture_output=True, check=True, timeout=5).stdout
+            result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", psm],
+                                    input=crop, capture_output=True, check=True, timeout=5)
+            lines.extend(result.stdout.decode(errors="replace").splitlines())
+    return [mkw.normalize_label(line) for line in lines if mkw.normalize_label(line)]
+
+
+def wait_for_menu(client, stage, deadline, out, optional=False, steps_on_match=False):
+    """Wait for a stylized menu entry read from the menu panel (fuzzy match)."""
+    expected = mkw.normalize_label(stage["wait_menu"])
+    steps = stage.get("steps")
+    if mkw.wait_for_presents(client) is None:
+        (out / "checkpoint-failed.png").write_bytes(b"")
+        raise RuntimeError("the game did not start presenting")
+    png = None
+    next_press = 0.0
+    while time.monotonic() < deadline:
+        now = time.monotonic()
+        if steps and not steps_on_match and now >= next_press and deadline - now >= 1:
+            replay(client, steps, remaining(deadline, 10))
+            next_press = now + 2.0
+        png = mkw.screenshot(client, 720)
+        for line in menu_lines(png):
+            if expected in line or difflib.SequenceMatcher(None, expected, line).ratio() >= 0.6:
+                if steps and steps_on_match and deadline - now >= 1:
+                    replay(client, steps, remaining(deadline, 10))
+                return True
+        time.sleep(0.5)
+    if optional:
+        return False
+    if png is not None:
+        (out / "checkpoint-failed.png").write_bytes(png)
+    raise RuntimeError(f"menu checkpoint timed out: {stage}")
+
+
+def select_course(client, args, name, deadline, out):
+    """Select one course on the Time Trials world map and verify its card."""
+    table = mkw.load_course_map(args.course_map)
+    target = table["courses"].get(name)
+    if target is None:
+        raise RuntimeError(f"{name!r} is not in {args.course_map}")
+    if "grid" in table:
+        if mkw.grid_select(client, table, name):
+            return
+        (out / "checkpoint-failed.png").write_bytes(mkw.screenshot(client))
+        raise RuntimeError(f"course selection timed out: {name!r}")
+    width, height = table.get("screen", [1280, 720])
+    point = (target[0] * width, target[1] * height)
+    png = None
+    while time.monotonic() < deadline:
+        png = mkw.screenshot(client)
+        if mkw.find_ring(png) is not None:
+            break
+        time.sleep(0.25)
+    else:
+        if png is not None:
+            (out / "checkpoint-failed.png").write_bytes(png)
+        raise RuntimeError("the course map did not open")
+    if not mkw.ensure_zoomed_out(client):
+        (out / "checkpoint-failed.png").write_bytes(mkw.screenshot(client))
+        raise RuntimeError("the course map did not zoom out")
+    if not mkw.hover_course(client, point, name, args.course_names):
+        (out / "checkpoint-failed.png").write_bytes(mkw.screenshot(client))
+        raise RuntimeError(f"course selection timed out: {name!r}")
+
+
 def wait_for_scene(client, stage, deadline, out):
     text = stage.get("wait_text")
     expected = " ".join(text.casefold().split()) if text else None
+    labels = stage.get("wait_manual")
+    race_timer = stage.get("wait_race_timer")
+    if labels:
+        print(f"  In the game window, select: {' → '.join(labels)}. Leave the last option highlighted.",
+              flush=True)
+        expected_labels = {normalized_label(label) for label in labels}
     png = None
     while time.monotonic() < deadline:
         try:
-            png = screenshot(client, 540 if text else 360)
+            png = screenshot(client, 720 if labels or race_timer else (540 if text else 360))
         except EmulatorError:
             time.sleep(0.25)
             continue
-        if expected:
-            result = subprocess.run(["tesseract", "stdin", "stdout"],
+        if expected or labels:
+            command = ["tesseract", "stdin", "stdout"]
+            if labels:
+                command.extend(["--psm", "11"])
+            result = subprocess.run(command,
                                     input=png, capture_output=True, check=True, timeout=5)
-            if expected in " ".join(result.stdout.decode(errors="replace").casefold().split()):
+            recognized = result.stdout.decode(errors="replace")
+            if labels and expected_labels <= {normalized_label(line) for line in recognized.splitlines()}:
+                return
+            if expected and expected in " ".join(recognized.casefold().split()):
+                return
+        elif race_timer:
+            if race_timer_running(png):
                 return
         else:
             result = subprocess.run(
@@ -408,7 +551,7 @@ def wait_for_scene(client, stage, deadline, out):
     raise RuntimeError(f"scene checkpoint timed out: {stage}")
 
 
-def prepare_scene(client, process, case, deadline, out):
+def prepare_scene(client, process, case, deadline, out, args):
     for stage in case.get("boot", []):
         if process.poll() is not None:
             raise RuntimeError(f"emulator exited during boot ({process.returncode})")
@@ -418,8 +561,35 @@ def prepare_scene(client, process, case, deadline, out):
                 if process.poll() is not None:
                     raise RuntimeError(f"emulator exited during boot ({process.returncode})")
                 time.sleep(min(0.25, max(0, end - time.monotonic()), remaining(deadline)))
-        elif "steps" in stage and "wait_text" not in stage:
+        elif ("steps" in stage and "wait_text" not in stage and "wait_menu" not in stage
+              and "wait_menu_optional" not in stage):
             replay(client, stage["steps"], remaining(deadline, stage.get("timeout_s", 60)))
+        elif "menu_select" in stage:
+            stage_deadline = min(deadline, time.monotonic() + stage.get("timeout_s", 60))
+            if not mkw.menu_select(client, stage["menu_select"]):
+                (out / "checkpoint-failed.png").write_bytes(mkw.screenshot(client))
+                raise RuntimeError(f"could not highlight menu entry {stage['menu_select']!r}")
+        elif "select_course" in stage:
+            stage_deadline = min(deadline, time.monotonic() + stage.get("timeout_s", 120))
+            select_course(client, args, stage["select_course"], stage_deadline, out)
+        elif "wait_menu" in stage:
+            stage_deadline = min(deadline, time.monotonic() + stage.get("timeout_s", 120))
+            wait_for_menu(client, stage, stage_deadline, out)
+        elif "wait_menu_optional" in stage:
+            stage_deadline = min(deadline, time.monotonic() + stage.get("timeout_s", 8))
+            wait_for_menu(client, {**stage, "wait_menu": stage["wait_menu_optional"]},
+                          stage_deadline, out, optional=True, steps_on_match=True)
+        elif "calibrate" in stage:
+            print("calibrating the MKW course map...", file=sys.stderr, flush=True)
+            (out / "map-before.png").write_bytes(mkw.screenshot(client))
+            found = mkw.scan(client, args.course_names, deadline=deadline)
+            if found is None:
+                (out / "checkpoint-failed.png").write_bytes(mkw.screenshot(client))
+                raise RuntimeError("the course map did not open (see checkpoint-failed.png)")
+            table = {"screen": [1280, 720], "courses": dict(sorted(found.items()))}
+            mkw.save_course_map(args.course_map, table)
+            print(f"calibrated {len(found)} courses into {args.course_map}",
+                  file=sys.stderr, flush=True)
         else:
             stage_deadline = min(deadline, time.monotonic() + stage.get("timeout_s", 60))
             wait_for_scene(client, stage, stage_deadline, out)
@@ -503,7 +673,7 @@ def run_trial(args, capture_module, seed, case, name, variant, out, metadata, sh
                 client = wait_for_server(process, log_path, deadline)
                 metadata["emulator"] = client.call("status", {"fps_window_ms": 0}, 3)
                 verify_title(metadata["emulator"], case)
-                prepare_scene(client, process, case, deadline, out)
+                prepare_scene(client, process, case, deadline, out, args)
                 measure(capture_module, client, int(pid_path.read_text()),
                         out, case, name, variant, args, deadline, metadata)
             finally:
@@ -547,8 +717,9 @@ def run_suite(args, cases, variants, repeats, baseline):
     check_idle(args.binary)
     if not args.background:
         benchmark_capture.preflight()
-    if any("wait_text" in stage for case in cases.values() for stage in case.get("boot", [])):
-        require(shutil.which("tesseract"), "wait_text boot stages need Tesseract OCR")
+    if any({"wait_text", "wait_manual", "wait_race_timer", "wait_menu", "select_course",
+            "calibrate"} & stage.keys() for case in cases.values() for stage in case.get("boot", [])):
+        require(shutil.which("tesseract"), "text checkpoints need Tesseract OCR")
     plan = {
         "cases": list(cases.values()), "variants": variants, "repeats": repeats, "baseline": baseline,
         "video_fps": args.video_fps, "overlay_layout": args.overlay_layout,
@@ -652,6 +823,20 @@ def main():
     try:
         manifest = args.manifest.resolve()
         suite, cases, variants = load_suite(manifest, args.case, args.variant)
+        args.course_names = sorted({stage["select_course"] for case in cases.values()
+                                    for stage in case.get("boot", []) if "select_course" in stage}
+                                   | {case["expected_scene"] for case in cases.values()
+                                      if case.get("expected_scene")
+                                      and any("calibrate" in stage
+                                              for stage in case.get("boot", []))})
+        if args.course_names:
+            listed = suite.get("course_map")
+            args.course_map = (source_path(manifest.parent, listed) if listed
+                               else manifest.parent / "mkw-course-map.json")
+        if args.background:
+            require(not any("wait_manual" in stage
+                            for case in cases.values() for stage in case.get("boot", [])),
+                    "manual checkpoints need a visible game window; omit --background")
         repeats = args.repeats if args.repeats is not None else suite.get("repeats", 1)
         require(type(repeats) is int and 1 <= repeats <= 100, "repeats must be in 1..100")
         require(1 <= args.video_fps <= 60, "video-fps must be in 1..60")

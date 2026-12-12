@@ -18,6 +18,7 @@
 #include "common/settings.h"
 #include "video_core/pipeline_cache_files.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw_resources.h"
+#include "video_core/renderer_vulkan/nvn/nvn_pipeline_discovery.h"
 #include "video_core/renderer_vulkan/nvn/nvn_sampler_aniso.h"
 #include "video_core/sampler_overrides.h"
 
@@ -234,12 +235,17 @@ void DrawResources::CollectCacheRows(std::vector<PipelineCache::Row>& rows) {
     }
 }
 
-void DrawResources::OpenCache(u64 title_id) {
+void DrawResources::OpenCache(u64 title_id, const std::array<u8, 32>& build_id) {
     if (cache_instance) {
         return;
     }
     PipelineCacheOptions options;
     options.title_id = title_id;
+    options.game_build_id = build_id;
+    const auto discovery = Discovery::PolicyForEnvironment(
+        !shader_refresh && Discovery::HasIdentity(title_id, build_id), std::getenv("EDEN_NX2_NVN_PORTABLE_DISCOVERY"));
+    options.record_portable_discovery = discovery.record;
+    options.read_portable_discovery = discovery.read;
     options.revision = Common::g_scm_rev;
     options.prefetch_graphics = !shader_refresh;
     options.async_compile = !shader_refresh && Settings::values.use_asynchronous_shaders.GetValue();
