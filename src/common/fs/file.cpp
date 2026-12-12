@@ -15,8 +15,10 @@
 #include "common/logging.h"
 
 #ifdef _WIN32
+#include <fcntl.h>
 #include <io.h>
 #include <share.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -95,8 +97,66 @@ namespace {
     case FileShareFlag::ShareWriteOnly:
         return _SH_DENYRD;
     case FileShareFlag::ShareReadWrite:
+    case FileShareFlag::ShareReadWriteDelete:
         return _SH_DENYNO;
     }
+}
+
+/**
+ * Opens a file that others may read, write, delete and rename while it is open, as files are on
+ * POSIX hosts. The C runtime's share flags never include FILE_SHARE_DELETE.
+ */
+[[nodiscard]] std::FILE* OpenShareDelete(const std::filesystem::path& path, FileAccessMode mode,
+                                         FileType type) {
+    DWORD access = 0;
+    DWORD disposition = 0;
+    int flags = type == FileType::BinaryFile ? _O_BINARY : _O_TEXT;
+    switch (mode) {
+    case FileAccessMode::Read:
+        access = GENERIC_READ;
+        disposition = OPEN_EXISTING;
+        flags |= _O_RDONLY;
+        break;
+    case FileAccessMode::Write:
+        access = GENERIC_WRITE;
+        disposition = CREATE_ALWAYS;
+        flags |= _O_WRONLY;
+        break;
+    case FileAccessMode::Append:
+        access = FILE_APPEND_DATA | SYNCHRONIZE;
+        disposition = OPEN_ALWAYS;
+        flags |= _O_WRONLY | _O_APPEND;
+        break;
+    case FileAccessMode::ReadWrite:
+        access = GENERIC_READ | GENERIC_WRITE;
+        disposition = OPEN_EXISTING;
+        flags |= _O_RDWR;
+        break;
+    case FileAccessMode::ReadAppend:
+        access = GENERIC_READ | FILE_APPEND_DATA | SYNCHRONIZE;
+        disposition = OPEN_ALWAYS;
+        flags |= _O_RDWR | _O_APPEND;
+        break;
+    }
+    const HANDLE handle =
+        CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        errno = GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND
+                    ? ENOENT
+                    : EACCES;
+        return nullptr;
+    }
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), flags);
+    if (fd == -1) {
+        CloseHandle(handle);
+        return nullptr;
+    }
+    std::FILE* const file = _wfdopen(fd, AccessModeToWStr(mode, type));
+    if (file == nullptr) {
+        _close(fd);
+    }
+    return file;
 }
 
 #else
@@ -255,7 +315,9 @@ void IOFile::Open(const fs::path& path, FileAccessMode mode, FileType type, File
     errno = 0;
 
 #ifdef _WIN32
-    if (flag != FileShareFlag::ShareNone) {
+    if (flag == FileShareFlag::ShareReadWriteDelete) {
+        file = OpenShareDelete(path, mode, type);
+    } else if (flag != FileShareFlag::ShareNone) {
         file = _wfsopen(path.c_str(), AccessModeToWStr(mode, type), ToWindowsFileShareFlag(flag));
     } else {
         _wfopen_s(&file, path.c_str(), AccessModeToWStr(mode, type));

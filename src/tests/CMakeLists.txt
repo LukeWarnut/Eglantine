@@ -56,6 +56,7 @@ add_executable(tests
     common/cpu_layout.cpp
     common/event.cpp
     common/fibers.cpp
+    common/fs_share_delete.cpp
     common/game_presets.cpp
     common/host_memory.cpp
     common/page_table.cpp

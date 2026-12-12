@@ -1,0 +1,43 @@
+---
+title: NX2 Homebrew
+---
+
+# Running Switch 2 homebrew
+
+Switch 2 homebrew NROs (built with libounce, recognized by their `OUN0` platform
+record) run on hardware inside a Switch 2 title's application process, started by
+ounce-hbloader. Eglantine loads them directly (`src/core/loader/nro.cpp`) and
+sets up the process the way that loader leaves it.
+
+## Process setup
+
+- **Memory layout.** Switch 2 homebrew gets the 12 GiB memory layout, as Switch
+  2 titles do, whatever the configured memory layout is. The configured layout
+  comes back when emulation stops (`src/core/core.cpp`).
+- **Counter frequency.** The guest counter runs at 31.25 MHz, the Switch 2 rate.
+  Set `EDEN_NX2_CNTFRQ=<Hz>` to override it.
+- **Physical memory.** The process has a 16 MiB system resource, and 2 GiB of
+  its memory limit is kept out of the total it reports. That leaves room for
+  `svcMapPhysicalMemory` beyond the heap that libnx sizes from the total.
+- **Alias region.** The alias region gets 64 GiB of extra padding, for a total
+  of 128 GiB.
+
+## Loader config
+
+The NRO's entry point gets a homebrew loader config with these entries:
+
+| Entry | Value |
+| --- | --- |
+| MainThreadHandle | The main thread's handle |
+| AppletType | Application |
+| NextLoadPath | Buffers for the next NRO path and its argv |
+| Argv | `sdmc:/` path of the NRO, then the configured program arguments |
+| OverrideService | An `ldr:ro` session, used for kaiHEN's JIT code mapping |
+| SyscallAvailableHint, SyscallAvailableHint2 | Every SVC from 0x00 to 0xBF is marked available |
+| OverrideHeap | Only for NROs chain loaded after the first one: the part of the heap they get |
+
+libnx's `envIsSyscallHinted` returns false for any SVC the config does not
+hint. Without the hints, homebrew that checks them before calling
+`svcMapPhysicalMemory` falls back to a smaller layout. One example is the
+hololive Dreams loader (holodori_nx2), which then crashed in Unity's graphics
+worker before its first frame.

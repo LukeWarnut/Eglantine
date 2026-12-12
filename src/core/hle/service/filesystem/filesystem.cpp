@@ -230,23 +230,30 @@ Result VfsDirectoryServiceWrapper::RenameDirectory(const std::string& src_path_,
     if (src == nullptr)
         return FileSys::ResultPathNotFound;
 
-    if (Common::FS::GetParentPath(src_path) == Common::FS::GetParentPath(dest_path)) {
-        std::string full_src_path = backing->GetFullPath() + "/" + src_path;
-        std::string full_dest_path = backing->GetFullPath() + "/" + dest_path;
-        if (!Common::FS::RenameDir(full_src_path, full_dest_path)) {
+    if (Common::FS::GetParentPath(src_path) != Common::FS::GetParentPath(dest_path)) {
+        // A move into another directory: the new parent has to exist, and a directory cannot
+        // move into itself.
+        if (GetDirectoryRelativeWrapped(backing, GetGuestParentPath(dest_path)) == nullptr) {
+            return FileSys::ResultPathNotFound;
+        }
+        if (dest_path.starts_with(src_path) &&
+            (dest_path.size() == src_path.size() || dest_path[src_path.size()] == '/' ||
+             dest_path[src_path.size()] == '\\')) {
             return ResultUnknown;
         }
-        return ResultSuccess;
+    }
+    if (backing->GetFileRelative(dest_path) != nullptr ||
+        GetDirectoryRelativeWrapped(backing, dest_path) != nullptr) {
+        return FileSys::ResultPathAlreadyExists;
     }
 
-    // TODO(DarkLordZach): Implement renaming across the tree (move).
-    ASSERT_MSG(false,
-               "Could not rename directory with path \"{}\" to new path \"{}\" because parent dirs "
-               "don't match -- UNIMPLEMENTED",
-               src_path, dest_path);
-
-    // TODO(DarkLordZach): Find a better error code for this
-    return ResultUnknown;
+    std::string full_src_path = backing->GetFullPath() + "/" + src_path;
+    std::string full_dest_path = backing->GetFullPath() + "/" + dest_path;
+    if (!Common::FS::RenameDir(full_src_path, full_dest_path)) {
+        // TODO(DarkLordZach): Find a better error code for this
+        return ResultUnknown;
+    }
+    return ResultSuccess;
 }
 
 Result VfsDirectoryServiceWrapper::OpenFile(FileSys::VirtualFile* out_file,

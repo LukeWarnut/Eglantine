@@ -53,6 +53,7 @@ enum class FileShareFlag {
     ShareReadOnly,  // Provides read only shared access to the file.
     ShareWriteOnly, // Provides write only shared access to the file.
     ShareReadWrite, // Provides read and write shared access to the file.
+    ShareReadWriteDelete, // As ShareReadWrite, and the file can be deleted or renamed while open.
 };
 
 enum class DirEntryFilter {

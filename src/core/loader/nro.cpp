@@ -234,17 +234,20 @@ constexpr u32 kEntryNextLoadPath = 2;
 constexpr u32 kEntryOverrideHeap = 3;
 constexpr u32 kEntryOverrideService = 4;
 constexpr u32 kEntryArgv = 5;
+constexpr u32 kEntrySyscallAvailableHint = 6;
 constexpr u32 kEntryAppletType = 7;
+constexpr u32 kEntrySyscallAvailableHint2 = 17;
 constexpr u32 kAppletTypeApplication = 0;
 constexpr u32 kEntryFlagMandatory = 1;
 // AArch64 encoding for svc #0x7 (ExitProcess).
 constexpr u32 kSvcExitProcessInstruction = 0xD40000E1;
 // "ldr:ro" as sm encodes service names.
 constexpr u64 kLdrRoServiceName = 0x00006f723a72646cULL;
-// MainThreadHandle, AppletType, NextLoadPath, Argv, OverrideService (ldr:ro), OverrideHeap (NROs
-// after the first), EndOfList
-constexpr size_t kNumEntries = 7;
+// MainThreadHandle, AppletType, NextLoadPath, Argv, OverrideService (ldr:ro), the two
+// SyscallAvailableHints, OverrideHeap (NROs after the first), EndOfList
+constexpr size_t kNumEntries = 9;
 constexpr size_t kLdrRoEntry = 4;
+constexpr size_t kOverrideHeapEntry = 7;
 constexpr size_t kConfigTableSize = kNumEntries * sizeof(ConfigEntry);
 // NextLoadPath buffers, sized like libnx's (hbmenu needs the entry to launch anything).
 constexpr size_t kNextLoadPathSize = 0x200;
@@ -353,12 +356,18 @@ void WriteLoaderConfig(Kernel::KProcess& process, const HomebrewImage& image, u6
         {kEntryNextLoadPath, 0, {base + image.NextPathOffset(), base + image.NextArgvOffset()}},
         {kEntryArgv, 0, {0, base + image.ArgvOffset()}},
         {kEntryOverrideService, 0, {kLdrRoServiceName, ldr_ro_handle}},
+        // Every SVC is available (the kernel does not check SVC access), but libnx treats an SVC
+        // without a hint as one the process was not granted, and homebrew checks the hints before
+        // svcMapPhysicalMemory and the other privileged calls.
+        {kEntrySyscallAvailableHint, 0, {~u64{0}, ~u64{0}}},
+        {kEntrySyscallAvailableHint2, 0, {~u64{0}, 0}},
         {kEntryEndOfList, 0, {0, 0}},
         {kEntryEndOfList, 0, {0, 0}},
     };
-    static_assert(kLdrRoEntry == 4);
+    static_assert(kLdrRoEntry == 4 && kOverrideHeapEntry == 7);
     if (heap_size != 0) {
-        entries[5] = {kEntryOverrideHeap, kEntryFlagMandatory, {heap_address, heap_size}};
+        entries[kOverrideHeapEntry] = {kEntryOverrideHeap, kEntryFlagMandatory,
+                                       {heap_address, heap_size}};
     }
     auto& memory = process.GetMemory();
     memory.WriteBlock(Common::ProcessAddress{base + image.ArgvOffset()}, image.argv.data(),

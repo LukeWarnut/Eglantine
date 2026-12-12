@@ -379,10 +379,15 @@ struct System::Impl {
                                      params.program_id, params.program_index);
         Settings::SetCurrentProgramIsSwitch2(switch2_program);
         Settings::SetAstcRecompressionOverride(std::nullopt);
+        const bool switch2_homebrew =
+            !switch2_program && virtual_filesystem != nullptr &&
+            Loader::IsSwitch2Homebrew(GetGameFileFromPath(virtual_filesystem, filepath));
 
         // Switch 2 titles size their heap from the total memory and need the 12 GiB layout. Set it
         // as a per-game value, so RestoreGlobalState brings back the configured layout afterwards.
-        if (switch2_program &&
+        // Switch 2 homebrew runs in a title's application process on hardware and gets its memory
+        // too (hololive Dreams' loader wants about 5.5 GiB free for its on-demand arena).
+        if ((switch2_program || switch2_homebrew) &&
             Settings::values.memory_layout_mode.GetValue() != Settings::MemoryLayout::Memory_12Gb) {
             LOG_INFO(Core, "Switch 2 program: using the 12 GiB memory layout");
             Settings::values.memory_layout_mode.SetGlobal(false);
@@ -400,10 +405,7 @@ struct System::Impl {
             const char* value = std::getenv("EDEN_NX2_CNTFRQ");
             return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ULL;
         }();
-        const bool switch2_counter =
-            switch2_program ||
-            (virtual_filesystem != nullptr &&
-             Loader::IsSwitch2Homebrew(GetGameFileFromPath(virtual_filesystem, filepath)));
+        const bool switch2_counter = switch2_program || switch2_homebrew;
         const u64 cntfrq = forced_cntfrq != 0 ? forced_cntfrq
                            : switch2_counter  ? Common::WallClock::Switch2CNTFRQ
                                               : Common::WallClock::CNTFRQ;
