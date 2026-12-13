@@ -386,21 +386,22 @@ void Split(Flow::Block* old_block, Flow::Block* new_block, Maxwell::Location pc)
         }
         return true;
     }
-    case 0x219: case 0x419: case 0x819: case 0xa19: case 0xc19:
+    case 0x219: case 0x419: case 0x619: case 0x819: case 0xa19: case 0xc19:
     case 0x299: case 0x499: case 0x899: {
         const bool is_uniform = opcode == 0x299 || opcode == 0x499 || opcode == 0x899;
         if (is_uniform && (dest > 63 || insn.Bits(24, 8) > 63 || insn.Bits(64, 8) > 63)) {
             return fail("native uniform shift mode");
         }
-        if (opcode == 0xa19 && (!ValidCbuf(insn) || insn.Bits(62, 2))) {
+        if ((opcode == 0xa19 || opcode == 0x619) && (!ValidCbuf(insn) || insn.Bits(62, 2))) {
             return fail("native constant buffer address");
         }
         if (insn.Bits(73, 2) == 0) {
             return fail("native funnel-shift mode");
         }
-        if (opcode == 0x419 || opcode == 0x499) {
-            // Rc is the immediate: Mesa NAK emits SHF.R[.W].{U32,S32}.HI Rd, RZ, Rb, imm for
-            // imm >> Rb, and paraLLEl-RDP SHF.R.W.U64 Rd, Ra, Rb, imm.
+        if (opcode == 0x419 || opcode == 0x499 || opcode == 0x619) {
+            // Rc is the immediate (0x619: a constant buffer word): Mesa NAK emits
+            // SHF.R[.W].{U32,S32}.HI Rd, RZ, Rb, imm for imm >> Rb, and paraLLEl-RDP
+            // SHF.R.W.U64 Rd, Ra, Rb, imm.
             if ((insn.words[2] & ~0x00011effU) != (is_uniform ? 0x08000000U : 0U)) {
                 return fail("native funnel-shift mode");
             }
@@ -1167,6 +1168,12 @@ struct AmpereBranchTableInfo {
             return fail("native constant buffer address");
         }
         return true;
+    case 0xd04: // F2F.F32.F16 of a uniform register (Mesa NAK)
+        if (insn.words[2] == 0x08101000U && insn.Bits(24, 8) == 0U &&
+            (insn.words[1] & ~0xd000003fU) == 0U) {
+            return true;
+        }
+        return fail("native scalar float conversion mode");
     case 0x304: // F2F.F16.F32, F2F.F32.F16
         if (insn.words[2] == 0x00101000U && insn.Bits(24, 8) == 0U &&
             (insn.words[1] & ~0xd00000ffU) == 0U) {
@@ -1304,9 +1311,10 @@ struct AmpereBranchTableInfo {
         return true;
     case 0x305: case 0xb05: case 0xd05: { // F2I
         const u32 mode = insn.words[2] & ~(opcode == 0xd05 ? 0x08000000U : 0U);
-        const bool half = opcode == 0x305 && (mode & ~0xc100U) == 0x00103000U;
         // NVN sets .NTZ (bit 77), Mesa NAK leaves it clear, on every form.
         const u32 rounded = mode | 0x2000U;
+        const bool half =
+            (opcode == 0x305 || opcode == 0xd05) && (rounded & ~0xc100U) == 0x00103000U;
         const bool small = rounded == 0x00212800U;
         const bool floor = (rounded & ~0x10100U) == 0x00207000U;
         const bool nearest = (rounded & ~0x10100U) == 0x00203000U;
@@ -2295,7 +2303,7 @@ bool IsDirectTier1Opcode(u32 opcode) noexcept {
     case 0x226:
     // Logic & bit operations
     case 0x212: case 0x812: case 0xa12: case 0xc12: case 0x292: case 0x892:
-    case 0x219: case 0x419: case 0x819: case 0xa19: case 0xc19:
+    case 0x219: case 0x419: case 0x619: case 0x819: case 0xa19: case 0xc19:
     case 0x299: case 0x499: case 0x899:
     case 0x21b:
     case 0x81a:
@@ -2329,7 +2337,7 @@ bool IsDirectTier2Opcode(u32 opcode) noexcept {
     case 0x20a: case 0x80a: case 0xa0a: case 0xc0a:                                     // FSET
     case 0x20b: case 0x80b: case 0xa0b: case 0xc0b:                                     // FSETP
     // FP16 ALU, scalar/packed conversions, and swizzled FP add
-    case 0x304: case 0xb04:                                                             // F2F
+    case 0x304: case 0xb04: case 0xd04:                                                             // F2F
     case 0x23e:
     case 0xa3e:
     case 0xc3e:                                                                         // F2FP
@@ -2409,7 +2417,7 @@ bool CanIfConvertPredicated(const Instruction& insn) noexcept {
     case 0x226:
     // Logic & bit operations
     case 0x212: case 0x812: case 0xa12: case 0xc12: case 0x292: case 0x892:
-    case 0x219: case 0x419: case 0x819: case 0xa19: case 0xc19:
+    case 0x219: case 0x419: case 0x619: case 0x819: case 0xa19: case 0xc19:
     case 0x299: case 0x499: case 0x899:
     case 0x21b:
     case 0x81a:
@@ -2432,7 +2440,7 @@ bool CanIfConvertPredicated(const Instruction& insn) noexcept {
     case 0x208: case 0x808: case 0xa08:
     case 0x20a: case 0x80a: case 0xa0a: case 0xc0a:
     case 0x20b: case 0x80b: case 0xa0b: case 0xc0b:
-    case 0x304: case 0xb04:
+    case 0x304: case 0xb04: case 0xd04:
     case 0x23e:
     case 0xa3e:
     case 0xc3e:

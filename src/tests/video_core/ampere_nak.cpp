@@ -16,6 +16,7 @@
 #include "shader_recompiler/frontend/ampere/control_flow.h"
 #include "shader_recompiler/frontend/ampere/instruction.h"
 #include "shader_recompiler/frontend/ampere/translate_program.h"
+#include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/ir_opt/passes.h"
 #include "shader_recompiler/object_pool.h"
 #include "shader_recompiler/program_header.h"
@@ -121,6 +122,13 @@ TEST_CASE("Ampere frontend accepts Mesa NAK encodings", "[ampere]") {
         Case{"SHF.R.W.U64 imm hi", {{0x08007419, 0x06174253, 0x00001a00, 0x000fc200}}},
         Case{"FSWZADD.FTZ", {{0x01017822, 0x00000066, 0x00010000, 0x001fc200}}},
         Case{"I2F.F32.S32 UR", {{0x00007d06, 0x00000001, 0x08201400, 0x000e0400}}},
+        // hololive Dreams (Unity on OunceVK)
+        Case{"F2I.S32.F16.TRUNC H1 no NTZ", {{0x003b7305, 0x1000003c, 0x0010d000, 0x00228200}}},
+        Case{"SHF.R.W.U32.HI reg,cbuf", {{0xff157619, 0x0040c000, 0x00011e14, 0x001fc800}}},
+        Case{"SHF.R.W.U32.HI reg,cbuf bank 2", {{0xff1e7619, 0x0080cc00, 0x00011e1d, 0x001fc800}}},
+        Case{"F2F.F32.F16 UR H1", {{0x001d7d04, 0x10000004, 0x08101000, 0x002e4200}}},
+        Case{"F2I.F16 UR H1", {{0x00337d05, 0x10000004, 0x0810d000, 0x004e0200}}},
+        Case{"F2I.F16 UR3 H1", {{0x00347d05, 0x10000003, 0x0810d000, 0x002e4200}}},
         Case{"I2F.F32.S32 cbuf", {{0x00027b06, 0x00800100, 0x00201400, 0x000e8200}}},
         Case{"LDG.E.128 [R.64+URZ]", {{0x2c307981, 0x0000003f, 0x0c1e8d00, 0x00004400}}},
         Case{"LDG !P0 load pred", {{0x04007981, 0x0000003f, 0x0c1ee90f, 0x000fe200}}},
@@ -309,6 +317,68 @@ TEST_CASE("Ampere indexed LDC offsets are signed", "[ampere]") {
         }
     }
     CHECK(negative);
+}
+
+} // namespace
+
+namespace {
+
+class RootTableEnv final : public Shader::Environment {
+public:
+    explicit RootTableEnv(bool homebrew) {
+        stage = Shader::Stage::VertexB;
+        native_homebrew = homebrew;
+    }
+    u64 ReadInstruction(u32) override { return 0; }
+    u32 ReadCbufValue(u32, u32) override { return 0; }
+    Shader::TextureType ReadTextureType(u32) override { return Shader::TextureType::Color2D; }
+    Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override {
+        return Shader::TexturePixelFormat::A8B8G8R8_UNORM;
+    }
+    bool IsTexturePixelFormatInteger(u32) override { return false; }
+    u32 ReadViewportTransformState() override { return 1; }
+    u32 TextureBoundBuffer() const override { return 2; }
+    u32 LocalMemorySize() const override { return 0; }
+    u32 SharedMemorySize() const override { return 0; }
+    std::array<u32, 3> WorkgroupSize() const override { return {1, 1, 1}; }
+    bool HasHLEMacroState() const override { return false; }
+    std::optional<Shader::ReplaceConstant> GetReplaceConstBuffer(u32, u32) override {
+        return std::nullopt;
+    }
+    void Dump(u64, u64) override {}
+};
+
+/// Runs BlitConstantsPass on InstanceId + c[24][0x4] (bank 17 once packed) and reports whether
+/// the root table read survived.
+bool KeepsBaseInstanceRead(bool homebrew) {
+    namespace IR = Shader::IR;
+    Shader::ObjectPool<IR::Inst> inst_pool;
+    Shader::ObjectPool<IR::Block> block_pool;
+    IR::Program program;
+    program.stage = Shader::Stage::VertexB;
+    IR::Block* const block = block_pool.Create(inst_pool);
+    program.blocks.push_back(block);
+    program.post_order_blocks.push_back(block);
+    IR::IREmitter ir{*block};
+    const IR::U32 base_instance = ir.GetCbuf(ir.Imm32(17U), ir.Imm32(4U));
+    const IR::U32 instance = ir.IAdd(ir.GetAttributeU32(IR::Attribute::InstanceId), base_instance);
+    ir.SetAttribute(IR::Attribute::Generic0X, ir.BitCast<IR::F32>(instance), ir.Imm32(0U));
+    RootTableEnv env{homebrew};
+    Shader::Optimization::BlitConstantsPass(env, program);
+    for (const auto& inst : block->Instructions()) {
+        if (inst.GetOpcode() == IR::Opcode::GetCbufU32 && inst.Arg(0).U32() == 17U &&
+            inst.Arg(1).U32() == 4U) {
+            return true;
+        }
+    }
+    return false;
+}
+
+TEST_CASE("Homebrew root table 0 reads are not blit constants", "[ampere]") {
+    // NVN's blit block holds the texel height at 0x4; under NVK it is the base instance
+    // (hololive Dreams' instanced static meshes lost every transform to 1/height).
+    CHECK_FALSE(KeepsBaseInstanceRead(false));
+    CHECK(KeepsBaseInstanceRead(true));
 }
 
 } // namespace

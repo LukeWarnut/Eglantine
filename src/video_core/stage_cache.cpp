@@ -63,6 +63,7 @@ StageCache::Recorder::Recorder(Shader::Environment& inner_) : inner{inner_} {
     stage = inner.ShaderStage();
     start_address = inner.StartAddress();
     is_proprietary_driver = inner.IsProprietaryDriver();
+    native_homebrew = inner.IsNativeHomebrew();
 }
 
 u64 StageCache::Recorder::Log(u8 kind, u32 a, u32 b, u32 c, u64 value) {
@@ -167,6 +168,7 @@ std::vector<u8> StageCache::Signature(Shader::Environment& env, u64 unique_hash,
     writer.Put(env.ShaderStage());
     writer.Put(env.StartAddress());
     writer.Put(env.IsProprietaryDriver());
+    writer.Put(env.IsNativeHomebrew());
     writer.Put(env.IsNativeProgram());
     writer.Put(env.SPH());
     writer.Put(env.GpPassthroughMask());

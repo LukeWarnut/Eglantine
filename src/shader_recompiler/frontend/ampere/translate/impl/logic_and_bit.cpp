@@ -71,8 +71,10 @@ void TranslatorVisitor::SHF(const Instruction& insn) {
     };
 
     const bool wrap = insn.Bits(75, 1) != 0;
-    // 0x419/0x499 take the high word as an immediate and the shift from Rc.
-    const bool imm_high = opcode == 0x419 || opcode == 0x499;
+    // 0x419/0x499 take the high word as an immediate, 0x619 from a constant buffer, and the shift
+    // from Rc.
+    const bool cbuf_high = opcode == 0x619;
+    const bool imm_high = opcode == 0x419 || opcode == 0x499 || cbuf_high;
     const bool is_imm = opcode == 0x819 || opcode == 0x899;
     const u32 low_reg = insn.Bits(24, 8);
     const u32 high_reg = insn.Bits(64, 8);
@@ -81,10 +83,14 @@ void TranslatorVisitor::SHF(const Instruction& insn) {
     const u32 data_type = insn.Bits(73, 2); // 1=U64, 2=S64, 3=U32
     const bool is_signed = data_type == 2U;
     const bool low_zero = low_reg == zero_reg;
-    const bool high_zero = imm_high ? insn.words[1] == 0U : high_reg == zero_reg;
+    const bool high_zero = cbuf_high  ? false
+                           : imm_high ? insn.words[1] == 0U
+                                      : high_reg == zero_reg;
 
     const IR::U32 low_val = read_reg(low_reg);
-    const IR::U32 high_val = imm_high ? ir.Imm32(insn.words[1]) : read_reg(high_reg);
+    const IR::U32 high_val = cbuf_high  ? ReadCbuf32(insn)
+                             : imm_high ? ir.Imm32(insn.words[1])
+                                        : read_reg(high_reg);
     const IR::U32 shift = is_imm            ? ir.Imm32(insn.words[1])
                           : imm_high        ? read_reg(high_reg)
                           : opcode == 0xa19 ? ReadCbuf32(insn)

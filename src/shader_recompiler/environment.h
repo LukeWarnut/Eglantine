@@ -210,6 +210,11 @@ public:
         return is_proprietary_driver;
     }
 
+    /// Switch 2 homebrew (no program id): Mesa NVK programs, with no NVN driver behind them.
+    [[nodiscard]] bool IsNativeHomebrew() const noexcept {
+        return native_homebrew;
+    }
+
     /// Task and mesh programs: SET_MESH_SHADER_A, SET_MESH_SHADER_B and SET_MESH_INIT_SHADER.
     [[nodiscard]] const std::array<u32, 3>& MeshRegisters() const noexcept {
         return mesh_registers;
@@ -229,6 +234,7 @@ protected:
     Stage stage{};
     u32 start_address{};
     bool is_proprietary_driver{};
+    bool native_homebrew{};
 public:
     ::Common::unordered_map<CbufWordKey, u32, CbufWordKeyHash> cbuf_word_cache;
     ::Common::unordered_map<HandleKey,  u32, HandleKeyHash> handle_cache;

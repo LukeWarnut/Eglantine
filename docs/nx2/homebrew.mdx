@@ -41,3 +41,16 @@ hint. Without the hints, homebrew that checks them before calling
 `svcMapPhysicalMemory` falls back to a smaller layout. One example is the
 hololive Dreams loader (holodori_nx2), which then crashed in Unity's graphics
 worker before its first frame.
+
+## Graphics
+
+Switch 2 homebrew draws through Mesa NVK, not NVN. NVK keeps its draw
+parameters in root table 0 (constant bank 24): the base vertex at 0x0 and the
+base instance at 0x4, loaded before every draw. For NVN titles, a shader that
+reads only the words of that bank where the console puts its blit parameter
+block has those reads replaced with render-area values
+(`BlitConstantsPass` in `src/shader_recompiler/ir_opt/position_pass.cpp`).
+Homebrew skips that pass and reads the table the game loaded. Otherwise an
+instanced draw reads its base instance as 1/height, which lost every static
+mesh in hololive Dreams' park (Unity's GPU Resident Drawer looks up each
+instance's transform from that index).

@@ -83,7 +83,10 @@ void PositionPass(Environment& env, IR::Program& program) {
 // 1 (0x18/0x1c), the UV clamp rectangle 0,0..1,1 (0x30-0x3c, read by the fragment shader), a zero
 // dither bias (0x40-0x48) and the integer source rectangle 0,0..W-1,H-1 (0x50-0x5c).
 void BlitConstantsPass(Environment& env, IR::Program& program) {
-    if (env.ShaderStage() != Stage::VertexB && env.ShaderStage() != Stage::Fragment) {
+    // Homebrew has no NVN driver to provide the block: under Mesa NVK, root table 0 holds the draw
+    // parameters (base vertex at 0x0, base instance at 0x4), which the game loads every draw.
+    if ((env.ShaderStage() != Stage::VertexB && env.ShaderStage() != Stage::Fragment) ||
+        env.IsNativeHomebrew()) {
         return;
     }
     // Bank 24 is root table 0, which games may load themselves (3D methods 0x504/0x508; the buffer

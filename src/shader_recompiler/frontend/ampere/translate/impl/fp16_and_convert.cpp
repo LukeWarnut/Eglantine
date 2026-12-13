@@ -229,9 +229,10 @@ std::pair<IR::U1, IR::U1> TranslatorVisitor::EvalHalfCompare(const Instruction& 
 
 void TranslatorVisitor::F2F(const Instruction& insn) {
     const u32 dest = insn.Bits(16, 8);
-    if (insn.words[2] == 0x00101000U) {
-        // F2F.F32.F16: bit 60 selects the high half of the source register.
-        const IR::Value halves = ir.UnpackFloat2x16(R(insn.Bits(32, 8)));
+    if ((insn.words[2] & ~0x08000000U) == 0x00101000U) {
+        // F2F.F32.F16: bit 60 selects the high half of the source register (0xd04: a uniform one).
+        const IR::U32 packed = insn.Bits(0, 12) == 0xd04U ? UR(insn.Bits(32, 8)) : R(insn.Bits(32, 8));
+        const IR::Value halves = ir.UnpackFloat2x16(packed);
         const IR::F16 half{ir.CompositeExtract(halves, insn.Bits(60, 1))};
         const IR::F32 widened{ir.FPConvert(32, half)};
         F(dest, ir.FPAbsNeg(widened, insn.Bits(62, 1) != 0U, insn.Bits(63, 1) != 0U));
@@ -579,9 +580,10 @@ void TranslatorVisitor::F2I(const Instruction& insn) {
     const u32 opcode = insn.Bits(0, 12);
     const u32 dest = insn.Bits(16, 8);
     const u32 mode = insn.words[2] & ~(opcode == 0xd05U ? 0x08000000U : 0U);
-    const bool half = opcode == 0x305U && (mode & ~0xc100U) == 0x00103000U;
     // NVN sets .NTZ (bit 77), Mesa NAK leaves it clear, on every form.
     const u32 rounded_mode = mode | 0x2000U;
+    const bool half =
+        (opcode == 0x305U || opcode == 0xd05U) && (rounded_mode & ~0xc100U) == 0x00103000U;
     const bool small = rounded_mode == 0x00212800U;
     const bool floor = (rounded_mode & ~0x10100U) == 0x00207000U;
     const bool nearest = (rounded_mode & ~0x10100U) == 0x00203000U;
@@ -597,7 +599,8 @@ void TranslatorVisitor::F2I(const Instruction& insn) {
     bool abs = false;
     bool neg = false;
     if (half) {
-        const IR::Value unpacked = ir.UnpackFloat2x16(R(insn.Bits(32, 8)));
+        const IR::U32 packed{opcode == 0xd05U ? UR(insn.Bits(32, 8)) : R(insn.Bits(32, 8))};
+        const IR::Value unpacked = ir.UnpackFloat2x16(packed);
         const IR::F16 lane{ir.CompositeExtract(unpacked, insn.Bits(60, 1))};
         op_a = IR::F32{ir.FPConvert(32, lane)};
     } else {

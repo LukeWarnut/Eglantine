@@ -153,7 +153,7 @@ void TranslateBlock(Environment& env, IR::Block* block, std::span<const Instruct
         case 0x212: case 0x812: case 0xa12: case 0xc12: case 0x292: case 0x892:
             visitor.LOP3(insn);
             break;
-        case 0x219: case 0x419: case 0x819: case 0xa19: case 0xc19:
+        case 0x219: case 0x419: case 0x619: case 0x819: case 0xa19: case 0xc19:
         case 0x299: case 0x499: case 0x899:
             visitor.SHF(insn);
             break;
@@ -240,7 +240,7 @@ void TranslateBlock(Environment& env, IR::Block* block, std::span<const Instruct
             break;
 
         // FP16 ALU, scalar/packed conversions, and swizzled FP add
-        case 0x304: case 0xb04:
+        case 0x304: case 0xb04: case 0xd04:
             visitor.F2F(insn);
             break;
         case 0x23e:
