@@ -60,7 +60,7 @@ effect on VTX-HLE.
 | --- | --- |
 | `read_memory`, `read_gpu_memory` | Read-only; up to 64 KiB per request. GPU memory is read at the next frame end. |
 | `search_memory` | Up to 256 results per call and 10 seconds of search budget; defaults to the heap region. |
-| `input`, `input_sequence` | Up to 36,000 presented frames; sequences allow up to 1,000 steps. Inputs are released when the request finishes or times out. |
+| `input`, `input_sequence` | Up to 36,000 presented frames; sequences allow up to 1,000 steps. Inputs are released when the request finishes or times out. A step's `touch` ([x, y], 0 to 1 from the top left) holds one finger there in place of the touch screen; a drag is consecutive steps with a moving point, and the finger lifts at the first step without one. |
 | `write_memory` | Writes 1–4,096 guest-memory bytes; requires `EDEN_NX2_DEBUG_WRITE=1`. Record and restore the returned previous bytes. |
 | `capture_frame` | Waits up to 600 seconds. One frame capture can run at a time. |
 | `screenshot` | Height 144–2,160 pixels; waits up to 30 seconds for a presented frame. |

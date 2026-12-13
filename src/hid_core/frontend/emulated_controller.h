@@ -88,11 +88,13 @@ struct AnalogSticks {
 };
 
 /// Input from the debug server (docs/nx2/debug-mcp.md, "Input"). Buttons are ORed into the real
-/// ones; a stick that is set replaces the real stick and its direction buttons.
+/// ones; a stick that is set replaces the real stick and its direction buttons. A touch point
+/// (0..1 across the screen) replaces the real touch screen with one finger held there.
 struct InjectedInput {
     NpadButton buttons{};
     std::optional<AnalogStickState> left;
     std::optional<AnalogStickState> right;
+    std::optional<Common::Point<f32>> touch;
 };
 
 /// Asked on every read of the npad buttons and sticks while installed: the input to apply now.

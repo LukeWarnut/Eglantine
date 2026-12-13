@@ -33,6 +33,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/nvn/hle_running.h"
 #include "core/memory.h"
+#include "hid_core/frontend/emulated_console.h"
 #include "hid_core/hid_core.h"
 #include "video_core/gpu.h"
 #include "video_core/nvn_draw_probe.h"
@@ -619,8 +620,15 @@ json RunInput(ToolState& state, const std::vector<InputStep>& steps, const json&
     controller->SetInputInjector([script, start] {
         return InputAt(*script, start, g_nx2_present_count.load(std::memory_order_relaxed));
     });
+    HID::EmulatedConsole* const console = hid.GetEmulatedConsole();
+    console->SetTouchInjector([script, start]() -> std::optional<Common::Point<f32>> {
+        const auto input =
+            InputAt(*script, start, g_nx2_present_count.load(std::memory_order_relaxed));
+        return input ? input->touch : std::nullopt;
+    });
     SCOPE_EXIT {
         controller->SetInputInjector({});
+        console->SetTouchInjector({});
     };
     const auto begin = std::chrono::steady_clock::now();
     const auto deadline = begin + std::chrono::seconds{timeout};
@@ -1157,9 +1165,10 @@ InputStep ParseInputStep(const json& step) {
         throw std::runtime_error{"a step is an object"};
     }
     for (const auto& [key, value] : step.items()) {
-        if (key != "buttons" && key != "left_stick" && key != "right_stick" && key != "frames") {
+        if (key != "buttons" && key != "left_stick" && key != "right_stick" && key != "touch" &&
+            key != "frames") {
             throw std::runtime_error{fmt::format(
-                "unknown key \"{}\": want buttons, left_stick, right_stick, frames", key)};
+                "unknown key \"{}\": want buttons, left_stick, right_stick, touch, frames", key)};
         }
     }
     InputStep result{.input = {}, .frames = 0};
@@ -1200,6 +1209,17 @@ InputStep ParseInputStep(const json& step) {
     };
     result.input.left = stick("left_stick");
     result.input.right = stick("right_stick");
+    if (step.contains("touch")) {
+        const json& value = step.at("touch");
+        const auto coordinate = [&](size_t index) {
+            if (!value.is_array() || value.size() != 2 || !value[index].is_number() ||
+                value[index].get<double>() < 0.0 || value[index].get<double>() > 1.0) {
+                throw std::runtime_error{"touch must be [x, y] with both in 0..1"};
+            }
+            return value[index].get<f32>();
+        };
+        result.input.touch = Common::Point<f32>{coordinate(0), coordinate(1)};
+    }
     return result;
 }
 

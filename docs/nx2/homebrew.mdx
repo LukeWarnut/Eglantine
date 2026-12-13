@@ -36,6 +36,15 @@ The NRO's entry point gets a homebrew loader config with these entries:
 | SyscallAvailableHint, SyscallAvailableHint2 | Every SVC from 0x00 to 0xBF is marked available |
 | OverrideHeap | Only for NROs chain loaded after the first one: the part of the heap they get |
 
+An NRO launched from another one (hbmenu) runs in the same process, as with
+ounce-hbloader. Its image is copied to the bottom of the heap and mapped as
+code from there, and the rest of the heap above it is its OverrideHeap. The
+top of the heap stays plain heap, so a program can shrink the override with
+`svcSetHeapSize`. The hololive Dreams loader does that to make room for its
+on-demand memory arena. When the image was at the top of the heap, that shrink
+failed with 0xd401 when the game was started from hbmenu, and Unity read
+through a null pointer before the login screen.
+
 libnx's `envIsSyscallHinted` returns false for any SVC the config does not
 hint. Without the hints, homebrew that checks them before calling
 `svcMapPhysicalMemory` falls back to a smaller layout. One example is the
@@ -54,3 +63,13 @@ Homebrew skips that pass and reads the table the game loaded. Otherwise an
 instanced draw reads its base instance as 1/height, which lost every static
 mesh in hololive Dreams' park (Unity's GPU Resident Drawer looks up each
 instance's transform from that index).
+
+NVK's `vkCmdClearAttachments` passes each clear rectangle through the clear
+rect registers (`SET_CLEAR_RECT_HORIZONTAL`/`VERTICAL` with
+`CLEAR_SURFACE_CONTROL.use_clear_rect`), with the scissor off. The Vulkan
+renderer bounds a clear to that rectangle, and to the scissor when the clear
+uses it (`src/video_core/clear_rect.h`). A clear rect that was never written
+(all zero) does not bound the clear. hololive Dreams clears each cascade tile of
+its shadow atlas this way. When the whole atlas was cleared instead, only the
+last cascade drawn survived. Shadows then flickered whenever the camera
+changed which cascades Unity drew.

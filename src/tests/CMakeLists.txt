@@ -16,6 +16,7 @@ add_executable(tests
     common/test_shader_cache_isolation.cpp
     core/nx2_frame_interval.cpp
     video_core/upload_batch.cpp
+    video_core/clear_rect.cpp
     video_core/texture_handle_root_table.cpp
     video_core/free_frame_queue.cpp
     video_core/end_renderpass_barriers.cpp

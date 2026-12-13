@@ -50,7 +50,7 @@ Hashes and keys must be all 16 hex digits.
 | `capture_image` | one PNG of a capture made this session |
 | `reject_shaders` | reject/restore programs by native key or shader hash |
 | `read_memory`, `search_memory`, `read_gpu_memory` | guest/GPU memory (<= 64 KiB per read) |
-| `input`, `input_sequence` | buttons/sticks for exact numbers of presented frames |
+| `input`, `input_sequence` | buttons/sticks/one touch finger for exact numbers of presented frames; touch-only games (Android ports) drag the camera with moving `touch` steps |
 | `sample` | profiler (Windows only) |
 
 Limits: `capture_frame`, `reject_shaders`, `read_gpu_memory` are Vulkan only; fps and input follow Switch 2 presents; one request at a time; no pause or frame step.

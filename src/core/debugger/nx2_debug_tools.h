@@ -98,7 +98,8 @@ struct InputStep {
     u64 frames;
 };
 
-/// {buttons?, left_stick?, right_stick?, frames}. Sticks are [x, y] in -1..1. Throws
+/// {buttons?, left_stick?, right_stick?, touch?, frames}. Sticks are [x, y] in -1..1; touch is a
+/// finger held at [x, y] in 0..1 across the screen. Throws
 /// std::runtime_error on unknown keys, buttons or out-of-range values.
 [[nodiscard]] InputStep ParseInputStep(const nlohmann::json& step);
 

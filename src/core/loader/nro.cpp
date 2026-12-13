@@ -651,9 +651,11 @@ bool ContinueHomebrewChain(Core::System& system, Kernel::KProcess& process,
         }
     }
 
-    // As ounce-hbloader: load the NRO into the top of the heap, alias that as code and give the
-    // rest of the heap to it. The process has no memory left for new pages once libnx has sized
-    // its heap, and the first mapping cannot be reused: crt0 locks its RELRO read-only.
+    // As ounce-hbloader: load the NRO into the bottom of the heap, alias that as code and give the
+    // rest of the heap, above it, to it. The process has no memory left for new pages once libnx
+    // has sized its heap, and the first mapping cannot be reused: crt0 locks its RELRO read-only.
+    // Programs that shrink their heap override with svcSetHeapSize (the hololive Dreams loader)
+    // free its top, which has to be plain heap.
     const u64 heap_address = GetInteger(page_table.GetHeapRegionStart());
     const u64 heap_size = page_table.GetCurrentHeapSize();
     const size_t image_size = image->memory.size();
@@ -676,7 +678,7 @@ bool ContinueHomebrewChain(Core::System& system, Kernel::KProcess& process,
         return 0;
     };
     const u64 base = heap_size > image_size ? find_free() : 0;
-    const u64 alias_source = heap_address + heap_size - image_size;
+    const u64 alias_source = heap_address;
     const Result result = base == 0 ? Kernel::ResultOutOfMemory
                                     : page_table.MapCodeMemory(base, alias_source, image_size);
     if (R_FAILED(result)) {
@@ -696,7 +698,7 @@ bool ContinueHomebrewChain(Core::System& system, Kernel::KProcess& process,
         }
     }
     WriteLoaderConfig(process, *image, base, main_thread_handle, chain.ldr_ro_handle,
-                      heap_address, heap_size - image_size);
+                      heap_address + image_size, heap_size - image_size);
 
     // Enter it on this thread, with the stack libnx restored before returning to the loader.
     auto* const arm = process.GetArmInterface(system.Kernel().CurrentPhysicalCoreIndex());

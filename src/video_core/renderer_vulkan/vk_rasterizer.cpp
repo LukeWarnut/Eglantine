@@ -44,6 +44,7 @@
 #include "common/settings.h"
 #include "core/hle/nvn/hle_running.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/clear_rect.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/control/channel_state.h"
@@ -2168,6 +2169,22 @@ void RasterizerVulkan::Clear(u32 layer_count) {
         .baseArrayLayer = regs.clear_surface.layer,
         .layerCount = layer_count,
     };
+    if (VideoCommon::UsesClearRect(regs.clear_control.use_clear_rect, regs.clear_rect.x_min,
+                                   regs.clear_rect.x_max, regs.clear_rect.y_min,
+                                   regs.clear_rect.y_max)) {
+        const VideoCommon::ClearArea bounds = VideoCommon::IntersectClearAreas(
+            {.x = clear_rect.rect.offset.x,
+             .y = clear_rect.rect.offset.y,
+             .width = clear_rect.rect.extent.width,
+             .height = clear_rect.rect.extent.height},
+            VideoCommon::ClearRectArea(
+                regs.clear_rect.x_min, regs.clear_rect.x_max, regs.clear_rect.y_min,
+                regs.clear_rect.y_max,
+                regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft,
+                static_cast<s32>(regs.surface_clip.height), up_scale, down_shift));
+        clear_rect.rect = {.offset = {.x = bounds.x, .y = bounds.y},
+                           .extent = {.width = bounds.width, .height = bounds.height}};
+    }
     const auto clamp_rect_to_render_area = [render_area](VkRect2D& rect) -> bool {
         const auto clamp_axis = [](s32& offset, u32& extent, u32 limit) {
             auto clamp_offset = [&offset, limit]() {
@@ -2215,7 +2232,7 @@ void RasterizerVulkan::Clear(u32 layer_count) {
         clear_rect.rect.offset.x == 0 && clear_rect.rect.offset.y == 0 &&
         clear_rect.rect.extent.width >= render_area.width &&
         clear_rect.rect.extent.height >= render_area.height;
-    const bool can_defer_clear = ENABLE_DEFERRED_CLEAR && (!regs.clear_control.use_scissor || clear_covers_render_area) &&
+    const bool can_defer_clear = ENABLE_DEFERRED_CLEAR && clear_covers_render_area &&
                                  regs.clear_surface.layer == 0 &&
                                  !scheduler.IsRenderPassActive() &&
                                  (!use_color || color_full_channels) && ds_deferrable;

@@ -276,7 +276,19 @@ ConsoleMotion EmulatedConsole::GetMotion() const {
 
 TouchFingerState EmulatedConsole::GetTouch() const {
     std::scoped_lock lock{mutex};
+    if (touch_injector) {
+        if (const auto point = touch_injector()) {
+            TouchFingerState state{};
+            state[0] = {.position = *point, .id = 0, .pressed = true};
+            return state;
+        }
+    }
     return console.touch_state;
+}
+
+void EmulatedConsole::SetTouchInjector(TouchInjector injector) {
+    std::scoped_lock lock{mutex};
+    touch_injector = std::move(injector);
 }
 
 std::optional<std::size_t> EmulatedConsole::GetIndexFromFingerId(std::size_t finger_id) const {

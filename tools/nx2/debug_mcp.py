@@ -30,6 +30,9 @@ BUTTONS = ["A", "B", "X", "Y", "L", "R", "ZL", "ZR", "Plus", "Minus", "Up", "Dow
            "StickL", "StickR"]
 STICK = {"type": "array", "items": {"type": "number", "minimum": -1, "maximum": 1},
          "minItems": 2, "maxItems": 2, "description": "[x, y], up is +y"}
+TOUCH = {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
+         "minItems": 2, "maxItems": 2,
+         "description": "[x, y] across the screen, 0..1 from the top left"}
 
 TOOLS = [
     {
@@ -235,7 +238,8 @@ TOOLS = [
         "description": "Holds buttons and sticks on player 1 (or the handheld controller) for "
                        "'frames' presented frames from the next present on, then releases; returns "
                        "when done. Buttons are added to the owner's; a given stick replaces the "
-                       "owner's. Fails and releases when frames stop (paused or loading) for "
+                       "owner's; touch holds one finger at [x, y] (0..1 across the screen) in "
+                       "place of the touch screen. Fails and releases when frames stop (paused or loading) for "
                        "timeout_s (default frames / 20 + 10).",
         "inputSchema": {
             "type": "object",
@@ -243,6 +247,7 @@ TOOLS = [
                 "buttons": {"type": "array", "items": {"type": "string", "enum": BUTTONS}},
                 "left_stick": STICK,
                 "right_stick": STICK,
+                "touch": TOUCH,
                 "frames": {"type": "integer", "minimum": 1, "maximum": 36000},
             },
                            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 900}},
@@ -253,7 +258,9 @@ TOOLS = [
         "name": "input_sequence",
         "description": "Runs input steps back to back, each for exactly its 'frames' presented "
                        "frames, so a camera pan or walk replays identically for an A/B test. A "
-                       "step without buttons or sticks leaves the owner's input alone. At most "
+                       "touch drag is consecutive steps with a moving touch point; the finger "
+                       "lifts at the first step without one. A step without buttons, sticks or "
+                       "touch leaves the owner's input alone. At most "
                        "1000 steps and 36000 frames.",
         "inputSchema": {
             "type": "object",
@@ -263,6 +270,7 @@ TOOLS = [
                 "buttons": {"type": "array", "items": {"type": "string", "enum": BUTTONS}},
                 "left_stick": STICK,
                 "right_stick": STICK,
+                "touch": TOUCH,
                 "frames": {"type": "integer", "minimum": 1, "maximum": 36000},
             },
                                     "required": ["frames"]}},

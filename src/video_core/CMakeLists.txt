@@ -42,6 +42,7 @@ add_library(video_core STATIC
     buffer_cache/word_manager.h
     cache_types.h
     capture.h
+    clear_rect.h
     cdma_pusher.cpp
     cdma_pusher.h
     compatible_formats.cpp

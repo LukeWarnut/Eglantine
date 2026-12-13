@@ -25,6 +25,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
+#include "hid_core/frontend/emulated_console.h"
 #include "tests/core/system_test_context.h"
 #include "tests/temp_path.h"
 #include "video_core/nvn_draw_probe.h"
@@ -416,12 +417,17 @@ TEST_CASE("Debug input steps parse buttons, sticks and frames", "[core][nx2_debu
     REQUIRE(step.input.left->x == Core::HID::HID_JOYSTICK_MAX);
     REQUIRE(step.input.left->y == -16384);
     REQUIRE_FALSE(step.input.right);
+    REQUIRE_FALSE(step.input.touch);
     const auto idle = Core::Nx2Debug::ParseInputStep(json{{"frames", 1}});
     REQUIRE(idle.input.buttons == Core::HID::NpadButton::None);
+    const auto touch = Core::Nx2Debug::ParseInputStep(json{{"touch", {0.25, 1.0}}, {"frames", 2}});
+    REQUIRE(touch.input.touch->x == 0.25f);
+    REQUIRE(touch.input.touch->y == 1.0f);
     for (const json& bad :
          {json{{"buttons", {"A"}}}, json{{"frames", 0}}, json{{"frames", 36001}},
           json{{"frames", 1}, {"buttons", {"Home"}}}, json{{"frames", 1}, {"stick_l", {0, 0}}},
           json{{"frames", 1}, {"left_stick", {1.5, 0}}}, json{{"frames", 1}, {"right_stick", {0}}},
+          json{{"frames", 1}, {"touch", {0.5, 1.5}}}, json{{"frames", 1}, {"touch", {-0.1, 0}}},
           json::array()}) {
         CAPTURE(bad.dump());
         REQUIRE_THROWS_AS(Core::Nx2Debug::ParseInputStep(bad), std::exception);
@@ -465,6 +471,23 @@ TEST_CASE("Injected input merges buttons and replaces sticks while installed",
     controller.SetInputInjector({});
     REQUIRE(controller.GetNpadButtons().raw == None);
     REQUIRE(controller.GetSticks().left.x == 0);
+}
+
+TEST_CASE("Injected touch replaces the touch screen while installed", "[core][nx2_debug_server]") {
+    Core::HID::EmulatedConsole console;
+    REQUIRE_FALSE(console.GetTouch()[0].pressed);
+    std::optional<Common::Point<f32>> point = Common::Point<f32>{0.25f, 0.75f};
+    console.SetTouchInjector([&] { return point; });
+    const auto held = console.GetTouch();
+    REQUIRE(held[0].pressed);
+    REQUIRE(held[0].position.x == 0.25f);
+    REQUIRE(held[0].position.y == 0.75f);
+    REQUIRE_FALSE(held[1].pressed);
+    point.reset();
+    REQUIRE_FALSE(console.GetTouch()[0].pressed);
+    point = Common::Point<f32>{0.5f, 0.5f};
+    console.SetTouchInjector({});
+    REQUIRE_FALSE(console.GetTouch()[0].pressed);
 }
 
 TEST_CASE("Debug server draw hashes take 1 to 16 hex digits", "[core][nx2_debug_server]") {

@@ -54,6 +54,10 @@ struct ConsoleMotion {
 
 using TouchFingerState = std::array<TouchFinger, MaxActiveTouchInputs>;
 
+/// Asked on every read of the touch state while installed: a finger to hold at this point
+/// (0..1 across the screen) in place of the real touch screen, or nothing for the real one.
+using TouchInjector = std::function<std::optional<Common::Point<f32>>()>;
+
 struct ConsoleStatus {
     // Data from input_common
     ConsoleMotionValues motion_values{};
@@ -133,6 +137,9 @@ public:
     /// Returns the latest status of touch input from the console
     TouchFingerState GetTouch() const;
 
+    /// Installs (or, with an empty function, removes) the debug server's touch injector.
+    void SetTouchInjector(TouchInjector injector);
+
     /**
      * Adds a callback to the list of events
      * @param update_callback A ConsoleUpdateCallback that will be triggered
@@ -189,6 +196,8 @@ private:
 
     // Stores the current status of all console input
     ConsoleStatus console;
+
+    TouchInjector touch_injector;
 };
 
 } // namespace Core::HID
